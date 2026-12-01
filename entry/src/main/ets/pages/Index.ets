@@ -67,6 +67,7 @@ const COOKIE_SAVE_INTERVAL_MS: number = 60000;
 const PAGE_LIMIT: number = HOME_POST_LIMIT;
 const INITIAL_HIGH_QUALITY_POSTS: number = 10;
 const MEDIA_LOOKAHEAD: number = 5;
+const READER_COLUMN_WIDTH: number = 650;
 const HOME_HEADER_HEIGHT: number = 92;
 const HOME_PULL_REFRESH_DISTANCE: number = 64;
 const THREAD_CACHE_LIMIT: number = 24;
@@ -563,6 +564,7 @@ struct Index {
   private profileRetried: boolean = false;
   @State private profileTab: string = '';
   @State private wideTablet: boolean = false;
+  @State private readerSideInset: number = 0;
   @State private discoverySections: DiscoverySection[] = [];
   @State private discoveryProbe: ReaderProbe | null = null;
   @State private discoveryQuery: string = '';
@@ -4965,8 +4967,9 @@ struct Index {
             }
           }.width('100%').border({ width: 1, color: RULE }).borderRadius(14).padding({ bottom: 4 })
         }, (section: DiscoverySection) => section.kind + ':' + section.title)
-      }.width('100%').padding({ left: 14, right: 14, top: 10, bottom: bottomOffset + 14 })
-    }.width('100%').layoutWeight(1).align(Alignment.TopStart).scrollBar(BarState.Off)
+      }.width('100%').constraintSize(this.readerColumnSize())
+        .padding({ left: 14, right: 14, top: 10, bottom: bottomOffset + 14 })
+    }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
   }
 
   @Builder
@@ -6689,6 +6692,8 @@ struct Index {
         }
       }.width('100%').height('100%').scrollBar(BarState.Off)
         .cachedCount(2)
+        .padding(homeTab < 0 && this.surface === Surface.Detail ? 0 :
+          { left: this.readerSideInset, right: this.readerSideInset })
         .backgroundColor(homeTab < 0 && this.surface === Surface.Detail ? PAPER : SOFT)
         .contentEndOffset(bottomOffset)
         .onWillStartFling(() => { this.feedFlinging[homeTab + 1] = true; })
@@ -6784,9 +6789,13 @@ struct Index {
     return this.posts.filter((post: Post) => this.profileMediaFilter === 1 ? post.photos.length > 0 : post.video);
   }
 
+  private readerColumnSize(): ConstraintSizeOptions {
+    return { maxWidth: this.wideTablet ? '100%' : READER_COLUMN_WIDTH };
+  }
+
   @Builder
   homeContent(bottomOffset: number) {
-    Stack({ alignContent: Alignment.TopStart }) {
+    Stack({ alignContent: Alignment.Top }) {
       Swiper() {
         Column() { this.feed(bottomOffset, 0) }.width('100%').height('100%')
         Column() { this.feed(bottomOffset, 1) }.width('100%').height('100%')
@@ -6810,7 +6819,7 @@ struct Index {
               .onClick(() => this.openWeb(ui('添加时间线', this.locale), '/i/lists'))
           }.width('100%').border({ width: { bottom: 1 }, color: RULE })
         }.width('100%').backgroundColor($r('app.color.header_idle'))
-      }.width('100%').padding({ top: this.statusInset })
+      }.width('100%').constraintSize(this.readerColumnSize()).padding({ top: this.statusInset })
         .translate({ y: this.homeHeaderHidden ? -HOME_HEADER_HEIGHT : 0 })
         .opacity(this.homeHeaderHidden ? 0 : 1)
         .hitTestBehavior(this.homeHeaderHidden ? HitTestMode.None : HitTestMode.Default)
@@ -6930,7 +6939,7 @@ struct Index {
 
   @Builder
   profilePage() {
-    Stack({ alignContent: Alignment.TopStart }) {
+    Stack({ alignContent: Alignment.Top }) {
       Column() {
         this.feed(this.bottomInset)
       }.width('100%').height('100%')
@@ -6944,8 +6953,8 @@ struct Index {
           onTap: () => { if (this.content !== Content.Loading && !this.refreshing) this.refreshFeed(); } })
         GlassButton({ image: $r('app.media.nav_search'), fixedWidth: 36, buttonHeight: 36, iconSize: 19,
           accessibilityLabel: ui('搜索此账号', this.locale), onTap: () => this.searchProfile() })
-      }.width('100%').padding({ left: 14, right: 14, top: this.statusInset + 9 })
-    }.width('100%').height('100%').constraintSize({ maxWidth: this.wideTablet ? '100%' : 650 }).backgroundColor(PAPER)
+      }.width('100%').constraintSize(this.readerColumnSize()).padding({ left: 14, right: 14, top: this.statusInset + 9 })
+    }.width('100%').height('100%').backgroundColor(PAPER)
   }
 
   @Builder
@@ -6980,6 +6989,7 @@ struct Index {
         canOpenWeb: chat,
         error: this.content === Content.Failed ? this.problem : '',
         bottomInset: bottomOffset,
+        sideInset: this.readerSideInset,
         scroller: chat ? this.inboxScroller : this.notificationScroller(path),
         onOpen: (row: InboxRow) => { if (chat) this.openConversation(row); else this.openNotification(row); },
         onUnlock: () => this.showChatWeb(),
@@ -7528,11 +7538,12 @@ struct Index {
 
   @Builder
   mountedHome() {
-    Stack({ alignContent: Alignment.BottomEnd }) {
+    Stack({ alignContent: Alignment.Bottom }) {
       this.homeContent(this.bottomInset + (this.wideTablet ? 0 : this.tabHeight + 27))
       if (this.session === Session.Active) {
         ComposeFloatingButton({ label: ui('发帖', this.locale), trackGrip: this.foreground && this.homeIsVisible(),
           onOpen: () => this.openPostComposer() })
+          .width('100%').constraintSize(this.readerColumnSize())
           .margin({ bottom: this.bottomInset + (this.wideTablet ? 12 : this.tabHeight + 23) })
       }
     }.width('100%').height('100%')
@@ -7649,7 +7660,7 @@ struct Index {
         .borderRadius({ topLeft: this.drawerOffset() > 0 ? 30 : 0, bottomLeft: this.drawerOffset() > 0 ? 30 : 0 })
         .clip(this.drawerOffset() > 0)
         .translate({ x: this.drawerOffset() })
-    }.width('100%').height('100%').constraintSize({ maxWidth: this.wideTablet ? '100%' : 650 }).clip(true)
+    }.width('100%').height('100%').clip(true)
       .parallelGesture(
         PanGesture({ direction: PanDirection.Horizontal, distance: 12 })
           .onActionUpdate((event: GestureEvent) => this.dragDrawer(event.offsetX))
@@ -7925,7 +7936,9 @@ struct Index {
         }
       })
       .onSizeChange((_old: SizeOptions, size: SizeOptions) => {
-        const wide = deviceInfo.deviceType === 'tablet' && Number(size.width) >= 900;
+        const width = Number(size.width);
+        const wide = deviceInfo.deviceType === 'tablet' && width >= 900;
+        this.readerSideInset = wide ? 0 : Math.max(0, (width - READER_COLUMN_WIDTH) / 2);
         if (this.wideTablet === wide) return;
         this.wideTablet = wide;
         this.drawerOpen = false;

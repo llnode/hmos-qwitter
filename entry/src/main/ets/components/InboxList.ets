@@ -57,6 +57,7 @@ export struct InboxList {
   @Prop canOpenWeb: boolean = false;
   @Prop error: string = '';
   @Prop bottomInset: number = 0;
+  @Prop sideInset: number = 0;
   scroller: Scroller = new Scroller();
   onOpen: (row: InboxRow) => void = () => {};
   onRetry: () => void = () => {};
@@ -231,6 +232,7 @@ export struct InboxList {
         }
       }
     }.width('100%').layoutWeight(1).cachedCount(6).contentEndOffset(this.bottomInset).backgroundColor(PAPER)
+      .padding({ left: this.sideInset, right: this.sideInset })
       .onWillScroll((offset: number, _state: ScrollState, source: ScrollSource) => {
         if (this.messages && offset < 0 && (source === ScrollSource.DRAG || source === ScrollSource.OTHER_USER_INPUT)) {
           this.scrollingToOlder = true;
