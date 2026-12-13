@@ -291,7 +291,7 @@ if [ "$UPGRADE_SERVICE" != "1" ] || ! $SUDO grep -qE '^PUSH_POLL_INTERVAL_SEC=' 
   upsert_env "PUSH_POLL_INTERVAL_SEC" "60"
 fi
 if [ "$UPGRADE_SERVICE" != "1" ] || ! $SUDO grep -qE '^MAX_BROWSER_RSS_MB=' "$ENV_FILE" 2>/dev/null; then
-  upsert_env "MAX_BROWSER_RSS_MB" "650"
+  upsert_env "MAX_BROWSER_RSS_MB" "900"
 fi
 if [ "$UPGRADE_SERVICE" != "1" ] || ! $SUDO grep -qE '^BROWSER_IDLE_SLEEP_SEC=' "$ENV_FILE" 2>/dev/null; then
   upsert_env "BROWSER_IDLE_SLEEP_SEC" "300"

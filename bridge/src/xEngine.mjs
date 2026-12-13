@@ -567,7 +567,7 @@ export class XBridgeEngine {
     this.upstreamProxy = String(opts.upstreamProxy || '').trim();
     this.feedPollIntervalSec = Math.max(45, Number(opts.feedPollIntervalSec) || 60);
     this.pushPollIntervalSec = Math.max(30, Number(opts.pushPollIntervalSec) || 60);
-    this.maxBrowserRssMb = Math.max(300, Number(opts.maxBrowserRssMb) || 650);
+    this.maxBrowserRssMb = Math.max(300, Number(opts.maxBrowserRssMb) || 900);
     const rawIdleSec = opts.browserIdleSleepSec;
     this.browserIdleSleepMs =
       rawIdleSec === 0 || rawIdleSec === '0'

@@ -32,7 +32,7 @@ const accountManager = new AccountManager(DATA_DIR, {
   upstreamProxy: process.env.UPSTREAM_PROXY || '',
   feedPollIntervalSec: Number(process.env.FEED_POLL_INTERVAL_SEC || 60),
   pushPollIntervalSec: Number(process.env.PUSH_POLL_INTERVAL_SEC || 60),
-  maxBrowserRssMb: Number(process.env.MAX_BROWSER_RSS_MB || 650),
+  maxBrowserRssMb: Number(process.env.MAX_BROWSER_RSS_MB || 900),
   browserIdleSleepSec: process.env.BROWSER_IDLE_SLEEP_SEC ?? 300,
 });
 accountManager.startSchedulers();
