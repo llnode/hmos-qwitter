@@ -1,5 +1,6 @@
 import { http } from '@kit.NetworkKit';
 import { webview } from '@kit.ArkWeb';
+import { QidSdk } from '@qmart/qid-sdk';
 import {
   buildBridgeMediaProxyUrl,
   isBridgeConfigured,
@@ -81,6 +82,34 @@ export interface BridgeCloudUpgradeResult {
   fromVersion: string;
   toVersion: string;
   requiresDockerRebuild: boolean;
+  error: string;
+}
+
+export interface BridgeClientTokenItem {
+  id: string;
+  label: string;
+  prefix: string;
+  last4: string;
+  qidSub: string;
+  createdAt: number;
+  lastUsedAt: number;
+  qidVerifiedAt: number;
+}
+
+export interface BridgeClientTokensResult {
+  ok: boolean;
+  isMasterToken: boolean;
+  currentTokenId: string;
+  qidSub: string;
+  tokens: BridgeClientTokenItem[];
+  error: string;
+}
+
+export interface BridgeCreateTokenResult {
+  ok: boolean;
+  token: string;
+  item: BridgeClientTokenItem | null;
+  tokens: BridgeClientTokenItem[];
   error: string;
 }
 
@@ -643,6 +672,12 @@ export class RemoteBridgeClient {
         'Accept': 'application/json',
         'Authorization': 'Bearer ' + tok
       };
+      try {
+        const qidTok = await QidSdk.getBearerToken();
+        if (qidTok && qidTok.trim().length >= 12) {
+          headers['X-Qid-Token'] = qidTok.trim();
+        }
+      } catch (_) {}
       const acct = (overrideAccount !== undefined ? overrideAccount : this.activeAccount).trim();
       if (acct) {
         headers['X-Qwitter-Account'] = acct;
@@ -664,6 +699,25 @@ export class RemoteBridgeClient {
       try {
         parsed = asMap(JSON.parse(rawText) as Object);
       } catch (_) {}
+      const errCode = parsed ? (getStr(parsed, 'error') || getStr(parsed, 'detail')) : '';
+      if (errCode === 'qid_required_for_client_token' || errCode === 'missing_qid_token') {
+        throw new Error('该操作/令牌绑定了 QID，请先在本机登录同一个 QID 账号');
+      }
+      if (errCode === 'qid_sub_mismatch') {
+        throw new Error('QID 账号不匹配：仅允许同一个 QID 下的终端操作或接入');
+      }
+      if (errCode === 'qid_not_bound_on_vps') {
+        throw new Error('服务端尚未绑定 QID，请先在已配置设备上登录 QID 并同步到 VPS');
+      }
+      if (errCode === 'invalid_qid_token' || errCode === 'invalid_qid_userinfo') {
+        throw new Error('本机 QID 登录态已过期，请重新登录 QID 后重试');
+      }
+      if (errCode === 'cannot_revoke_current_token') {
+        throw new Error('不能吊销本机当前正在使用的令牌');
+      }
+      if (errCode === 'max_client_tokens_reached') {
+        throw new Error('已达多终端令牌上限（20 个），请先吊销不再使用的令牌');
+      }
       if (resp.responseCode === 401) {
         throw new Error('访问令牌无效（401）');
       }
@@ -671,8 +725,7 @@ export class RemoteBridgeClient {
         throw new Error('VPS 尚未同步 X 登录态，请先在设置中同步登录态');
       }
       if (resp.responseCode < 200 || resp.responseCode >= 300 || !parsed) {
-        const errDetail = parsed ? (getStr(parsed, 'error') || getStr(parsed, 'detail')) : '';
-        throw new Error(errDetail || ('VPS 请求失败（HTTP ' + resp.responseCode.toString() + '）'));
+        throw new Error(errCode || ('VPS 请求失败（HTTP ' + resp.responseCode.toString() + '）'));
       }
       return parsed;
     } finally {
@@ -766,13 +819,20 @@ export class RemoteBridgeClient {
     let parsed: JsonMap | null = null;
     try {
       const copyBuf = bundleBytes.buffer.slice(bundleBytes.byteOffset, bundleBytes.byteOffset + bundleBytes.byteLength);
+      const otaHeaders: Record<string, string> = {
+        'Accept': 'application/json',
+        'Authorization': 'Bearer ' + tok,
+        'Content-Type': 'application/gzip'
+      };
+      try {
+        const qidTok = await QidSdk.getBearerToken();
+        if (qidTok && qidTok.trim().length >= 12) {
+          otaHeaders['X-Qid-Token'] = qidTok.trim();
+        }
+      } catch (_) {}
       const resp = await client.request(base + '/api/v1/system/upgrade', {
         method: http.RequestMethod.POST,
-        header: {
-          'Accept': 'application/json',
-          'Authorization': 'Bearer ' + tok,
-          'Content-Type': 'application/gzip'
-        },
+        header: otaHeaders,
         extraData: copyBuf,
         connectTimeout: 12000,
         readTimeout: 35000
@@ -1366,6 +1426,75 @@ export class RemoteBridgeClient {
   async logoutQidPush(overrideUrl?: string, overrideToken?: string): Promise<void> {
     const emptyBody: Record<string, Object> = {};
     await this.requestJson(http.RequestMethod.POST, '/api/v1/qid/logout', emptyBody, overrideUrl, overrideToken, 10000);
+  }
+
+  private hydrateClientTokenItem(raw: Object): BridgeClientTokenItem | null {
+    const m = asMap(raw);
+    if (!m) return null;
+    const id = getStr(m, 'id');
+    if (!id) return null;
+    return {
+      id,
+      label: getStr(m, 'label') || '其他终端',
+      prefix: getStr(m, 'prefix'),
+      last4: getStr(m, 'last4'),
+      qidSub: getStr(m, 'qidSub'),
+      createdAt: getNum(m, 'createdAt'),
+      lastUsedAt: getNum(m, 'lastUsedAt'),
+      qidVerifiedAt: getNum(m, 'qidVerifiedAt')
+    };
+  }
+
+  private hydrateClientTokenList(rawArr: Object[]): BridgeClientTokenItem[] {
+    const out: BridgeClientTokenItem[] = [];
+    for (let i = 0; i < rawArr.length; i++) {
+      const item = this.hydrateClientTokenItem(rawArr[i]);
+      if (item) out.push(item);
+    }
+    return out;
+  }
+
+  async listClientTokens(overrideUrl?: string, overrideToken?: string): Promise<BridgeClientTokensResult> {
+    const data = await this.requestJson(http.RequestMethod.GET, '/api/v1/tokens', undefined, overrideUrl, overrideToken, 12000, '');
+    return {
+      ok: getBool(data, 'ok'),
+      isMasterToken: getBool(data, 'isMasterToken'),
+      currentTokenId: getStr(data, 'currentTokenId'),
+      qidSub: getStr(data, 'qidSub'),
+      tokens: this.hydrateClientTokenList(asArr(data['tokens'])),
+      error: getStr(data, 'error')
+    };
+  }
+
+  async createClientToken(
+    label: string = '',
+    overrideUrl?: string,
+    overrideToken?: string
+  ): Promise<BridgeCreateTokenResult> {
+    const body: Record<string, Object> = {
+      'label': (label || '').trim().slice(0, 40)
+    };
+    const data = await this.requestJson(http.RequestMethod.POST, '/api/v1/tokens', body, overrideUrl, overrideToken, 12000, '');
+    const rawItem = data['item'];
+    return {
+      ok: getBool(data, 'ok'),
+      token: getStr(data, 'token'),
+      item: rawItem ? this.hydrateClientTokenItem(rawItem) : null,
+      tokens: this.hydrateClientTokenList(asArr(data['tokens'])),
+      error: getStr(data, 'error')
+    };
+  }
+
+  async revokeClientToken(
+    tokenId: string,
+    overrideUrl?: string,
+    overrideToken?: string
+  ): Promise<BridgeClientTokenItem[]> {
+    const body: Record<string, Object> = {
+      'id': (tokenId || '').trim()
+    };
+    const data = await this.requestJson(http.RequestMethod.POST, '/api/v1/tokens/revoke', body, overrideUrl, overrideToken, 12000, '');
+    return this.hydrateClientTokenList(asArr(data['tokens']));
   }
 
   async sendDmMessage(

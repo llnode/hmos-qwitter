@@ -56,6 +56,7 @@ import {
 } from '../core/QidPushService';
 import {
   BridgeAccountInfo,
+  BridgeClientTokenItem,
   BridgePushConfigPayload,
   BridgeStatusInfo,
   RemoteBridgeClient
@@ -84,6 +85,7 @@ import { CloudLoginCard } from './CloudLoginCard';
 import { VpsInstallerWizard } from './VpsInstallerWizard';
 import { Avatar, INK, MUTED, PAPER, RULE, SOFT } from './PostCard';
 import { bundleManager, common } from '@kit.AbilityKit';
+import { pasteboard } from '@kit.BasicServicesKit';
 import { LegalSection, legalSections } from '../data/LegalDocuments';
 import { APP_LANGUAGES, AppLanguage } from '../i18n/LocalePolicy';
 import { saveLanguage, ui } from '../i18n/LanguageSettings';
@@ -169,6 +171,15 @@ export struct SettingsPageView {
   @State private qidStatusNote: string = '';
   @State private showCloudLoginInSettings: boolean = false;
   @State private showServerConfigEditor: boolean = false;
+  @State private showClientTokensPanel: boolean = false;
+  @State private clientTokens: BridgeClientTokenItem[] = [];
+  @State private currentClientTokenId: string = '';
+  @State private clientTokensBusy: boolean = false;
+  @State private clientTokensNote: string = '';
+  @State private clientTokensError: boolean = false;
+  @State private draftTokenLabel: string = '';
+  @State private newlyGeneratedToken: string = '';
+  @State private newlyGeneratedTokenLabel: string = '';
   @State private showPushConfigPanel: boolean = false;
   @State private showApiUpgradePanel: boolean = false;
   @State private showSshEditor: boolean = false;
@@ -816,6 +827,149 @@ export struct SettingsPageView {
     if (!tok) return ui('未填写', this.locale);
     if (tok.length <= 10) return '••••••';
     return tok.slice(0, 6) + '••••' + tok.slice(-4);
+  }
+
+  private hasConfiguredBridgeServer(): boolean {
+    const cleanUrl = normalizeBridgeUrl(this.draftBridgeUrl || this.bridgeUrl);
+    const cleanTok = (this.draftBridgeToken || this.bridgeToken).trim();
+    return cleanUrl.length > 0 && cleanTok.length >= 16;
+  }
+
+  private copyPlainText(content: string, toastMsg: string): void {
+    if (!content) return;
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, content);
+      pasteboard.getSystemPasteboard().setData(data).then(() => {
+        this.getUIContext().getPromptAction().showToast({ message: toastMsg });
+      }).catch(() => {});
+    } catch (_) {}
+  }
+
+  private formatTokenTime(ms: number): string {
+    if (!ms || ms <= 0) return '';
+    const d = new Date(ms);
+    const mm = (d.getMonth() + 1).toString().padStart(2, '0');
+    const dd = d.getDate().toString().padStart(2, '0');
+    const hh = d.getHours().toString().padStart(2, '0');
+    const mi = d.getMinutes().toString().padStart(2, '0');
+    return `${mm}-${dd} ${hh}:${mi}`;
+  }
+
+  private formatClientTokenError(err: Error | undefined): string {
+    const msg = (err?.message || '').trim();
+    if (msg.includes('HTTP 404') || msg === 'not_found') {
+      return `当前 VPS 服务端版本较旧，请先在下方点击「云端热更新至 v${BUNDLED_BRIDGE_API_VERSION}」后再生成新令牌`;
+    }
+    return msg || ui('操作失败，请稍后重试', this.locale);
+  }
+
+  private async loadClientTokens(silent: boolean = false): Promise<void> {
+    if (this.clientTokensBusy) return;
+    const cleanUrl = normalizeBridgeUrl(this.draftBridgeUrl || this.bridgeUrl);
+    const cleanTok = (this.draftBridgeToken || this.bridgeToken).trim();
+    if (!cleanUrl || cleanTok.length < 16 || !this.qidSignedIn) return;
+    this.clientTokensBusy = true;
+    if (!silent) {
+      this.clientTokensNote = '';
+      this.clientTokensError = false;
+    }
+    try {
+      if (this.bridgeInfo && !this.bridgeInfo.qidConnected) {
+        await QidPushService.syncToConfiguredBridgeSilently(false, cleanUrl, cleanTok);
+      }
+      const res = await this.bridgeClient.listClientTokens(cleanUrl, cleanTok);
+      if (res.ok) {
+        this.clientTokens = res.tokens;
+        this.currentClientTokenId = res.currentTokenId;
+      }
+    } catch (err) {
+      if (!silent) {
+        this.clientTokensError = true;
+        this.clientTokensNote = this.formatClientTokenError(err as Error);
+      }
+    } finally {
+      this.clientTokensBusy = false;
+    }
+  }
+
+  private async generateNewClientToken(): Promise<void> {
+    if (this.clientTokensBusy) return;
+    const cleanUrl = normalizeBridgeUrl(this.draftBridgeUrl || this.bridgeUrl);
+    const cleanTok = (this.draftBridgeToken || this.bridgeToken).trim();
+    if (!cleanUrl || cleanTok.length < 16) {
+      this.clientTokensError = true;
+      this.clientTokensNote = ui('请先配置有效的服务器地址与访问令牌', this.locale);
+      return;
+    }
+    if (!this.qidSignedIn) {
+      this.clientTokensError = true;
+      this.clientTokensNote = ui('请先登录 QID 账户，仅允许为同一个 QID 下的其他终端生成令牌', this.locale);
+      return;
+    }
+    this.clientTokensBusy = true;
+    this.clientTokensError = false;
+    this.clientTokensNote = '';
+    try {
+      if (!this.bridgeInfo || !this.bridgeInfo.qidConnected) {
+        await QidPushService.syncToConfiguredBridgeSilently(false, cleanUrl, cleanTok);
+      }
+      const res = await this.bridgeClient.createClientToken(this.draftTokenLabel, cleanUrl, cleanTok);
+      if (!res.ok || !res.token) {
+        this.clientTokensError = true;
+        this.clientTokensNote = res.error || ui('生成新令牌失败', this.locale);
+        return;
+      }
+      this.newlyGeneratedToken = res.token;
+      this.newlyGeneratedTokenLabel = res.item?.label || this.draftTokenLabel.trim() || ui('其他终端', this.locale);
+      this.draftTokenLabel = '';
+      this.clientTokens = res.tokens;
+      this.clientTokensError = false;
+      this.clientTokensNote = ui('✓ 已生成新令牌（仅允许登录同一个 QID 的 Qwitter 终端接入）', this.locale);
+      this.getUIContext().getPromptAction().showToast({ message: ui('已生成新终端令牌', this.locale) });
+    } catch (err) {
+      this.clientTokensError = true;
+      this.clientTokensNote = this.formatClientTokenError(err as Error);
+    } finally {
+      this.clientTokensBusy = false;
+    }
+  }
+
+  private confirmRevokeClientToken(item: BridgeClientTokenItem): void {
+    try {
+      this.getUIContext().showAlertDialog({
+        title: ui('吊销终端令牌', this.locale),
+        message: ui('确定吊销「{0}」的访问令牌吗？吊销后该终端将立即失去此 VPS 的访问权限，不影响本机及其他终端。', this.locale, item.label),
+        autoCancel: true,
+        primaryButton: { value: ui('取消', this.locale), action: () => {} },
+        secondaryButton: {
+          value: ui('确认吊销', this.locale),
+          fontColor: '#F4212E',
+          action: () => { this.revokeClientTokenNow(item.id); }
+        }
+      });
+    } catch (_) {
+      this.revokeClientTokenNow(item.id);
+    }
+  }
+
+  private async revokeClientTokenNow(tokenId: string): Promise<void> {
+    if (this.clientTokensBusy || !tokenId) return;
+    const cleanUrl = normalizeBridgeUrl(this.draftBridgeUrl || this.bridgeUrl);
+    const cleanTok = (this.draftBridgeToken || this.bridgeToken).trim();
+    if (!cleanUrl || cleanTok.length < 16) return;
+    this.clientTokensBusy = true;
+    this.clientTokensError = false;
+    try {
+      const next = await this.bridgeClient.revokeClientToken(tokenId, cleanUrl, cleanTok);
+      this.clientTokens = next;
+      this.clientTokensNote = ui('✓ 已吊销该终端令牌', this.locale);
+      this.getUIContext().getPromptAction().showToast({ message: ui('令牌已吊销', this.locale) });
+    } catch (err) {
+      this.clientTokensError = true;
+      this.clientTokensNote = this.formatClientTokenError(err as Error);
+    } finally {
+      this.clientTokensBusy = false;
+    }
   }
 
   private isBridgeAccountActive(acc: BridgeAccountInfo): boolean {
@@ -1655,6 +1809,143 @@ export struct SettingsPageView {
           }
           .width('100%')
           .padding({ left: 14, right: 14, bottom: 14 })
+        }
+
+        if (this.hasConfiguredBridgeServer()) {
+          Divider().color(RULE).margin({ left: 14, right: 14 })
+
+          Row({ space: 10 }) {
+            Column({ space: 2 }) {
+              Text(ui('为其他终端生成新令牌', this.locale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+              Text(this.clientTokens.length > 0
+                ? `已生成 ${this.clientTokens.length} 个独立令牌 · 仅限同一个 QID 终端接入`
+                : ui('同 QID 下的其他 Qwitter 终端独立鉴权，可随时单独吊销', this.locale))
+                .fontSize(12).fontColor(MUTED)
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            Text(this.showClientTokensPanel ? ui('收起', this.locale) : ui('生成', this.locale))
+              .fontSize(13).fontColor(this.accent)
+          }
+          .width('100%')
+          .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+          .alignItems(VerticalAlign.Center)
+          .onClick(() => {
+            this.showClientTokensPanel = !this.showClientTokensPanel;
+            if (this.showClientTokensPanel) {
+              this.loadClientTokens(true);
+            } else {
+              this.newlyGeneratedToken = '';
+              this.newlyGeneratedTokenLabel = '';
+            }
+          })
+
+          if (this.showClientTokensPanel) {
+            Column({ space: 10 }) {
+              if (!this.qidSignedIn) {
+                Text(ui('仅允许同一个 QID 账户下的终端生成与使用新令牌，请先登录 QID。', this.locale))
+                  .fontSize(12.5).lineHeight(18).fontColor('#B26A00').width('100%')
+                Button(ui('前往登录 QID', this.locale))
+                  .width('100%').height(36).fontSize(13)
+                  .fontColor(accentForeground(this.accent)).backgroundColor(this.accent)
+                  .onClick(() => this.onOpen('QID、Q Push 与软总线同步', QID_PUSH_ROUTE))
+              } else {
+                Text(ui('生成的新令牌与主令牌相互独立，仅允许登录了同一个 QID 的 Qwitter 终端使用，可随时单独吊销。', this.locale))
+                  .fontSize(12).lineHeight(17).fontColor(MUTED).width('100%')
+
+                Row({ space: 8 }) {
+                  TextInput({ text: this.draftTokenLabel, placeholder: ui('终端备注（如 Pura X / 平板，可选）', this.locale) })
+                    .layoutWeight(1).height(38).backgroundColor(PAPER).borderRadius(10)
+                    .border({ width: 0.7, color: RULE })
+                    .onChange((val: string) => { this.draftTokenLabel = val; })
+
+                  Button(this.clientTokensBusy ? ui('生成中…', this.locale) : ui('生成新令牌', this.locale))
+                    .height(38).fontSize(13).fontWeight(FontWeight.Medium)
+                    .fontColor(accentForeground(this.accent)).backgroundColor(this.accent)
+                    .padding({ left: 14, right: 14 })
+                    .enabled(!this.clientTokensBusy)
+                    .onClick(() => this.generateNewClientToken())
+                }.width('100%')
+
+                if (this.newlyGeneratedToken) {
+                  Column({ space: 8 }) {
+                    Text(`${ui('新终端令牌已生成', this.locale)}（${this.newlyGeneratedTokenLabel}）`)
+                      .fontSize(13).fontWeight(FontWeight.Bold).fontColor('#188038')
+                    Text(`${ui('服务器', this.locale)}：${normalizeBridgeUrl(this.draftBridgeUrl || this.bridgeUrl)}`)
+                      .fontSize(12).fontColor(INK).width('100%')
+                    Text(this.newlyGeneratedToken)
+                      .fontSize(12).fontColor(INK).width('100%')
+                      .padding(8).borderRadius(8).backgroundColor(SOFT)
+                    Text(ui('请立即复制到目标 Qwitter 终端（需在目标终端登录同一个 QID），收起后不再展示明文。', this.locale))
+                      .fontSize(11.5).lineHeight(16).fontColor(MUTED).width('100%')
+                    Row({ space: 8 }) {
+                      Button(ui('复制令牌', this.locale))
+                        .layoutWeight(1).height(34).fontSize(12.5).fontWeight(FontWeight.Medium)
+                        .fontColor(accentForeground(this.accent)).backgroundColor(this.accent)
+                        .onClick(() => this.copyPlainText(this.newlyGeneratedToken, ui('已复制新终端令牌', this.locale)))
+                      Button(ui('复制地址与令牌', this.locale))
+                        .layoutWeight(1).height(34).fontSize(12.5)
+                        .fontColor(INK).backgroundColor(SOFT)
+                        .onClick(() => {
+                          const url = normalizeBridgeUrl(this.draftBridgeUrl || this.bridgeUrl);
+                          this.copyPlainText(`服务器地址：${url}\n访问令牌：${this.newlyGeneratedToken}`, ui('已复制服务器地址与新令牌', this.locale));
+                        })
+                    }.width('100%')
+                  }
+                  .width('100%').alignItems(HorizontalAlign.Start)
+                  .padding(12).borderRadius(12).backgroundColor(PAPER)
+                  .border({ width: 0.8, color: '#188038' })
+                }
+
+                if (this.clientTokensNote) {
+                  Text(this.clientTokensNote)
+                    .fontSize(12).lineHeight(17)
+                    .fontColor(this.clientTokensError ? '#C54A50' : '#188038')
+                    .width('100%')
+                }
+
+                if (this.clientTokens.length > 0) {
+                  Column() {
+                    ForEach(this.clientTokens, (item: BridgeClientTokenItem, idx: number) => {
+                      Column() {
+                        if (idx > 0) Divider().color(RULE).margin({ left: 10, right: 10 })
+                        Row({ space: 8 }) {
+                          Column({ space: 2 }) {
+                            Row({ space: 6 }) {
+                              Text(item.label)
+                                .fontSize(13.5).fontWeight(FontWeight.Medium).fontColor(INK)
+                                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+                              if (item.id === this.currentClientTokenId) {
+                                Text(ui('本机', this.locale))
+                                  .fontSize(10).fontColor('#188038')
+                                  .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                                  .borderRadius(6).backgroundColor('#1A188038')
+                              }
+                            }
+                            Text(`${item.prefix}••••${item.last4} · ${item.qidVerifiedAt > 0 ? ui('已验签同 QID', this.locale) : ui('待目标终端验签 QID', this.locale)}${item.createdAt > 0 ? ' · ' + this.formatTokenTime(item.createdAt) : ''}`)
+                              .fontSize(11.5).fontColor(MUTED)
+                              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+                          if (item.id !== this.currentClientTokenId) {
+                            Button(ui('吊销', this.locale))
+                              .height(28).fontSize(11.5).fontColor('#C54A50').backgroundColor(SOFT)
+                              .padding({ left: 10, right: 10 })
+                              .enabled(!this.clientTokensBusy)
+                              .onClick(() => this.confirmRevokeClientToken(item))
+                          }
+                        }
+                        .width('100%')
+                        .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+                        .alignItems(VerticalAlign.Center)
+                      }
+                    }, (item: BridgeClientTokenItem) => item.id + ':' + item.qidVerifiedAt.toString())
+                  }
+                  .width('100%').borderRadius(10).backgroundColor(PAPER)
+                }
+              }
+            }
+            .width('100%')
+            .padding({ left: 14, right: 14, bottom: 14 })
+          }
         }
       }
       .width('100%')

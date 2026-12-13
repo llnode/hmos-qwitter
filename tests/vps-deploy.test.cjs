@@ -150,7 +150,18 @@ test('in-app deploy hardening: rolling tail SSH buffer, streaming result fallbac
   // >300 KB noisy stdout preceding final result line must parse cleanly
   const noisyPrefix = ('#12 installing packages...\n').repeat(13000);
   const res = vd.parseInstallerResultLine(
-    noisyPrefix + 'QWITTER_INSTALL_RESULT={"ok":true,"url":"https://relay.example.com","token":"qwb_abcdef0123456789abcdef0123456789","domain":"relay.example.com","https":true,"httpsVerified":true,"ip":"203.0.113.10","port":8787,"version":"1.6.8"}\n'
+    noisyPrefix + 'QWITTER_INSTALL_RESULT={"ok":true,"url":"https://relay.example.com","token":"qwb_abcdef0123456789abcdef0123456789","domain":"relay.example.com","https":true,"httpsVerified":true,"ip":"203.0.113.10","port":8787,"version":"1.6.9"}\n'
   );
-  assert.ok(res && res.ok && res.version === '1.6.8');
+  assert.ok(res && res.ok && res.version === '1.6.9');
+
+  // Same-QID multi-terminal token client wiring checks
+  const rbcSrc = readFileSync(join(__dirname, '..', 'entry/src/main/ets/core/RemoteBridgeClient.ets'), 'utf8');
+  assert.ok(rbcSrc.includes("headers['X-Qid-Token']"), 'RemoteBridgeClient must attach X-Qid-Token for same-QID secondary token verification');
+  assert.ok(rbcSrc.includes('/api/v1/tokens'));
+  assert.ok(rbcSrc.includes('/api/v1/tokens/revoke'));
+  assert.ok(rbcSrc.includes('qid_sub_mismatch'));
+
+  const settingsSrc = readFileSync(join(__dirname, '..', 'entry/src/main/ets/components/SettingsPageView.ets'), 'utf8');
+  assert.ok(settingsSrc.includes('为其他终端生成新令牌'));
+  assert.ok(settingsSrc.includes('generateNewClientToken'));
 });
