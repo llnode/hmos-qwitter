@@ -2885,7 +2885,7 @@ export class XBridgeEngine {
     return {
       ok: true,
       service: 'qwitter-bridge',
-      version: '1.3.0',
+      version: '1.3.1',
       domain: String(process.env.BRIDGE_DOMAIN || '').trim(),
       httpsConfigured: Boolean(String(process.env.BRIDGE_DOMAIN || '').trim()),
       uptimeSec: Math.floor((Date.now() - this.startedAt) / 1000),

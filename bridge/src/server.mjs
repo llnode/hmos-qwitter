@@ -91,7 +91,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true,
         service: 'qwitter-bridge',
-        version: '1.3.0',
+        version: '1.3.1',
         domain: String(process.env.BRIDGE_DOMAIN || '').trim(),
         httpsConfigured: Boolean(String(process.env.BRIDGE_DOMAIN || '').trim()),
       });
@@ -329,7 +329,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, BIND_HOST, () => {
-  console.log(`[qwitter-bridge] v1.3.0 listening on http://${BIND_HOST}:${PORT}`);
+  console.log(`[qwitter-bridge] v1.3.1 listening on http://${BIND_HOST}:${PORT}`);
 });
 
 async function gracefulShutdown() {

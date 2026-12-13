@@ -1,6 +1,88 @@
 import { mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
+
+const DEFAULT_COMPRESS_MIN_BYTES = 160;
+
+/**
+ * Recursively strips empty default fields ("", false, 0, null, undefined, [])
+ * and derived recomputable `tokens` arrays from cached entity objects.
+ * NEVER applied to `kv` config/GraphQL features where explicit false/0 matters.
+ */
+export function compactPayload(value) {
+  if (value === null || value === undefined) return value;
+  if (Array.isArray(value)) {
+    const out = [];
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      if (item && typeof item === 'object') {
+        out.push(compactPayload(item));
+      } else {
+        out.push(item);
+      }
+    }
+    return out;
+  }
+  if (typeof value !== 'object') return value;
+
+  const out = {};
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k === 'tokens') continue; // Always recomputed by finalizeTokens() on hydration
+    const v = value[k];
+    if (v === '' || v === false || v === 0 || v === null || v === undefined) continue;
+    if (Array.isArray(v)) {
+      if (v.length === 0) continue;
+      out[k] = compactPayload(v);
+    } else if (typeof v === 'object') {
+      const nested = compactPayload(v);
+      if (Object.keys(nested).length > 0) {
+        out[k] = nested;
+      }
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+/**
+ * Compacts and optionally raw-deflates a cached JSON payload for SQLite storage.
+ * Returns a Uint8Array/Buffer (raw deflate BLOB, zero base64 overhead) when smaller,
+ * or compact JSON string otherwise.
+ */
+export function encodePayload(value, compress = true) {
+  const jsonStr = JSON.stringify(compactPayload(value));
+  if (compress && jsonStr.length >= DEFAULT_COMPRESS_MIN_BYTES) {
+    const rawBuf = Buffer.from(jsonStr, 'utf8');
+    const deflated = deflateRawSync(rawBuf, { level: 6 });
+    if (deflated.length + 4 < rawBuf.length) {
+      return deflated;
+    }
+  }
+  return jsonStr;
+}
+
+/**
+ * Decodes both new raw-deflate BLOB payloads, "z:<base64>" payloads, and legacy plain JSON TEXT rows.
+ */
+export function decodePayload(raw) {
+  if (raw === null || raw === undefined) return null;
+  try {
+    if (typeof raw === 'string') {
+      if (raw.startsWith('z:')) {
+        return JSON.parse(inflateRawSync(Buffer.from(raw.slice(2), 'base64')).toString('utf8'));
+      }
+      return JSON.parse(raw);
+    }
+    if (raw instanceof Uint8Array) {
+      return JSON.parse(inflateRawSync(raw).toString('utf8'));
+    }
+  } catch {}
+  return null;
+}
 
 export const FEED_MAX_POSTS_PER_TAB = 4000;
 export const NOTIF_MAX_PER_TAB = 2000;
@@ -34,8 +116,12 @@ const DEFAULT_PUSH_CONFIG = {
 };
 
 export class BridgeStore {
-  constructor(dataDir) {
+  constructor(dataDir, opts = {}) {
     this.dataDir = dataDir;
+    const envCompress = String(process.env.SQLITE_COMPRESS ?? '1').trim().toLowerCase();
+    this.compressPayloads = opts.compressPayloads !== undefined
+      ? Boolean(opts.compressPayloads)
+      : (envCompress !== '0' && envCompress !== 'false' && envCompress !== 'off');
     mkdirSync(dataDir, { recursive: true });
     this.dbPath = join(dataDir, 'qwitter-bridge.sqlite');
     this.db = new DatabaseSync(this.dbPath);
@@ -43,6 +129,60 @@ export class BridgeStore {
     this.db.exec('PRAGMA synchronous = NORMAL;');
     this.db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
     this.initSchema();
+    this.migrateLegacyPayloadsOnce();
+  }
+
+  encode(value) {
+    return encodePayload(value, this.compressPayloads);
+  }
+
+  decode(raw) {
+    return decodePayload(raw);
+  }
+
+  migrateLegacyPayloadsOnce() {
+    if (this.getKv('storage_compaction_v1', false)) return 0;
+    const tables = [
+      { table: 'feed_posts', pkCols: ['tab', 'post_id'] },
+      { table: 'notifications', pkCols: ['tab', 'notif_id'] },
+      { table: 'dm_conversations', pkCols: ['conv_id'] },
+      { table: 'dm_messages', pkCols: ['conv_id', 'msg_id'] },
+      { table: 'profiles', pkCols: ['handle_lower'] },
+      { table: 'profile_tab_posts', pkCols: ['handle_lower', 'tab', 'post_id'] },
+      { table: 'threads', pkCols: ['tweet_id'] },
+      { table: 'explore_cache', pkCols: ['tab'] },
+    ];
+    let migrated = 0;
+    try {
+      this.db.exec('BEGIN');
+      for (const spec of tables) {
+        const selectCols = [...spec.pkCols, 'payload'].join(', ');
+        const whereClause = spec.pkCols.map((c) => `${c} = ?`).join(' AND ');
+        const rows = this.db.prepare(`SELECT ${selectCols} FROM ${spec.table} WHERE typeof(payload) = 'text'`).all();
+        if (!rows.length) continue;
+        const upd = this.db.prepare(`UPDATE ${spec.table} SET payload = ? WHERE ${whereClause}`);
+        for (const r of rows) {
+          const parsed = this.decode(r.payload);
+          if (!parsed) continue;
+          const next = this.encode(parsed);
+          const pkVals = spec.pkCols.map((c) => r[c]);
+          upd.run(next, ...pkVals);
+          migrated++;
+        }
+      }
+      this.db.exec('COMMIT');
+      this.setKv('storage_compaction_v1', { doneAt: Date.now(), migrated, compressed: this.compressPayloads });
+      if (migrated > 0) {
+        try {
+          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+          this.db.exec('VACUUM;');
+          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        } catch {}
+      }
+    } catch {
+      try { this.db.exec('ROLLBACK'); } catch {}
+    }
+    return migrated;
   }
 
   initSchema() {
@@ -333,7 +473,8 @@ export class BridgeStore {
     ).all(tab, Math.max(1, Math.min(FEED_MAX_POSTS_PER_TAB, limit)), Math.max(0, offset));
     const out = [];
     for (const r of rows) {
-      try { out.push(JSON.parse(r.payload)); } catch {}
+      const obj = this.decode(r.payload);
+      if (obj) out.push(obj);
     }
     return out;
   }
@@ -369,7 +510,7 @@ export class BridgeStore {
       for (let i = 0; i < sliced.length; i++) {
         const p = sliced[i];
         if (!p || !p.id) continue;
-        ins.run(tab, String(p.id), i, Number(p.createdAtMs) || 0, now, JSON.stringify(p));
+        ins.run(tab, String(p.id), i, Number(p.createdAtMs) || 0, now, this.encode(p));
       }
       this.db.exec('COMMIT');
     } catch (err) {
@@ -385,7 +526,8 @@ export class BridgeStore {
     ).all(tab, Math.max(1, Math.min(NOTIF_MAX_PER_TAB, limit)));
     const out = [];
     for (const r of rows) {
-      try { out.push(JSON.parse(r.payload)); } catch {}
+      const obj = this.decode(r.payload);
+      if (obj) out.push(obj);
     }
     return out;
   }
@@ -411,7 +553,7 @@ export class BridgeStore {
         if (!item || !item.id) continue;
         const existing = checkStmt.get(tab, String(item.id));
         const pushedFlag = markAllPushed ? 1 : (existing ? Number(existing.pushed) : 0);
-        upsertStmt.run(tab, String(item.id), Number(item.timestampMs) || 0, pushedFlag, JSON.stringify(item));
+        upsertStmt.run(tab, String(item.id), Number(item.timestampMs) || 0, pushedFlag, this.encode(item));
         if (!existing && !markAllPushed) {
           newlyInserted.push(item);
         }
@@ -440,7 +582,8 @@ export class BridgeStore {
     ).all(Math.max(1, Math.min(DM_CONVS_MAX, limit)));
     const out = [];
     for (const r of rows) {
-      try { out.push(JSON.parse(r.payload)); } catch {}
+      const obj = this.decode(r.payload);
+      if (obj) out.push(obj);
     }
     return out;
   }
@@ -465,7 +608,7 @@ export class BridgeStore {
         const sortTs = Number(c.sortTimestampMs) || 0;
         const snippet = String(c.snippet || '');
         const pushedTs = markAllPushed ? sortTs : (prev ? Number(prev.pushed_ts) : 0);
-        ins.run(String(c.id), sortTs, snippet, pushedTs, JSON.stringify(c));
+        ins.run(String(c.id), sortTs, snippet, pushedTs, this.encode(c));
         if (!markAllPushed && c.unread && sortTs > pushedTs && (!prev || prev.last_snippet !== snippet || sortTs > Number(prev.sort_ts))) {
           newlyUpdated.push(c);
         }
@@ -500,7 +643,8 @@ export class BridgeStore {
         ).all(cid, cleanLimit);
     const out = [];
     for (let i = rows.length - 1; i >= 0; i--) {
-      try { out.push(JSON.parse(rows[i].payload)); } catch {}
+      const obj = this.decode(rows[i].payload);
+      if (obj) out.push(obj);
     }
     return out;
   }
@@ -574,7 +718,7 @@ export class BridgeStore {
     try {
       for (const m of messages) {
         if (!m || !m.id) continue;
-        ins.run(cid, String(m.id), Number(m.timestampMs) || 0, JSON.stringify(m));
+        ins.run(cid, String(m.id), Number(m.timestampMs) || 0, this.encode(m));
       }
       this.db.prepare(`
         DELETE FROM dm_messages WHERE conv_id = ? AND msg_id NOT IN (
@@ -596,7 +740,7 @@ export class BridgeStore {
     this.db.prepare(`
       INSERT INTO profiles (handle_lower, updated_at, payload) VALUES (?, ?, ?)
       ON CONFLICT(handle_lower) DO UPDATE SET updated_at = excluded.updated_at, payload = excluded.payload
-    `).run(hLower, Date.now(), JSON.stringify(profileData));
+    `).run(hLower, Date.now(), this.encode(profileData));
     this.db.prepare(`
       DELETE FROM profiles WHERE handle_lower NOT IN (
         SELECT handle_lower FROM profiles ORDER BY updated_at DESC LIMIT ?
@@ -609,7 +753,8 @@ export class BridgeStore {
     const hLower = String(handle).replace(/^@/, '').trim().toLowerCase();
     const row = this.db.prepare('SELECT updated_at, payload FROM profiles WHERE handle_lower = ?').get(hLower);
     if (!row) return null;
-    try { return { updatedAt: Number(row.updated_at), data: JSON.parse(row.payload) }; } catch { return null; }
+    const data = this.decode(row.payload);
+    return data ? { updatedAt: Number(row.updated_at), data } : null;
   }
 
   getProfileTabPosts(handle, tab = 0, limit = 60, offset = 0) {
@@ -620,7 +765,8 @@ export class BridgeStore {
     ).all(hLower, Number(tab) || 0, Math.max(1, Math.min(OWN_PROFILE_TAB_MAX, limit)), Math.max(0, offset));
     const out = [];
     for (const r of rows) {
-      try { out.push(JSON.parse(r.payload)); } catch {}
+      const obj = this.decode(r.payload);
+      if (obj) out.push(obj);
     }
     return out;
   }
@@ -659,7 +805,7 @@ export class BridgeStore {
       for (let i = 0; i < sliced.length; i++) {
         const p = sliced[i];
         if (!p || !p.id) continue;
-        ins.run(hLower, cleanTab, String(p.id), i, Number(p.createdAtMs) || 0, now, JSON.stringify(p));
+        ins.run(hLower, cleanTab, String(p.id), i, Number(p.createdAtMs) || 0, now, this.encode(p));
       }
       this.db.prepare(`
         INSERT INTO profile_tab_meta (handle_lower, tab, bottom_cursor, updated_at)
@@ -692,7 +838,7 @@ export class BridgeStore {
     this.db.prepare(`
       INSERT INTO threads (tweet_id, updated_at, payload) VALUES (?, ?, ?)
       ON CONFLICT(tweet_id) DO UPDATE SET updated_at = excluded.updated_at, payload = excluded.payload
-    `).run(String(tweetId), Date.now(), JSON.stringify(threadPayload));
+    `).run(String(tweetId), Date.now(), this.encode(threadPayload));
     this.db.prepare(`
       DELETE FROM threads WHERE tweet_id NOT IN (
         SELECT tweet_id FROM threads ORDER BY updated_at DESC LIMIT ?
@@ -704,7 +850,8 @@ export class BridgeStore {
     if (!tweetId) return null;
     const row = this.db.prepare('SELECT updated_at, payload FROM threads WHERE tweet_id = ?').get(String(tweetId));
     if (!row) return null;
-    try { return { updatedAt: Number(row.updated_at), data: JSON.parse(row.payload) }; } catch { return null; }
+    const data = this.decode(row.payload);
+    return data ? { updatedAt: Number(row.updated_at), data } : null;
   }
 
   getThreadsCount() {
@@ -785,10 +932,8 @@ export class BridgeStore {
     if (!cleanId) return '';
     const f = this.db.prepare('SELECT payload FROM feed_posts WHERE post_id = ? LIMIT 1').get(cleanId);
     if (f) {
-      try {
-        const p = JSON.parse(f.payload);
-        if (p && p.body) return String(p.body);
-      } catch {}
+      const p = this.decode(f.payload);
+      if (p && p.body) return String(p.body);
     }
     const th = this.getThread(cleanId);
     if (th && th.data && th.data.focal && th.data.focal.body) {
@@ -796,10 +941,8 @@ export class BridgeStore {
     }
     const pr = this.db.prepare('SELECT payload FROM profile_tab_posts WHERE post_id = ? LIMIT 1').get(cleanId);
     if (pr) {
-      try {
-        const p = JSON.parse(pr.payload);
-        if (p && p.body) return String(p.body);
-      } catch {}
+      const p = this.decode(pr.payload);
+      if (p && p.body) return String(p.body);
     }
     return '';
   }
@@ -809,11 +952,8 @@ export class BridgeStore {
     const cleanTab = String(tab || 'for_you').toLowerCase().trim() || 'for_you';
     const row = this.db.prepare('SELECT updated_at, payload FROM explore_cache WHERE tab = ?').get(cleanTab);
     if (!row) return null;
-    try {
-      return { updatedAt: Number(row.updated_at) || 0, data: JSON.parse(row.payload) };
-    } catch {
-      return null;
-    }
+    const data = this.decode(row.payload);
+    return data ? { updatedAt: Number(row.updated_at) || 0, data } : null;
   }
 
   saveExploreCache(tab, payload) {
@@ -821,7 +961,7 @@ export class BridgeStore {
     this.db.prepare(`
       INSERT INTO explore_cache (tab, updated_at, payload) VALUES (?, ?, ?)
       ON CONFLICT(tab) DO UPDATE SET updated_at = excluded.updated_at, payload = excluded.payload
-    `).run(cleanTab, Date.now(), JSON.stringify(payload));
+    `).run(cleanTab, Date.now(), this.encode(payload));
     this.db.prepare(`
       DELETE FROM explore_cache WHERE tab NOT IN (
         SELECT tab FROM explore_cache ORDER BY updated_at DESC LIMIT ?

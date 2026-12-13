@@ -322,6 +322,10 @@ if [ "$LOCAL_OK" != "1" ]; then
 fi
 log "qwitter-bridge 核心服务已就绪。"
 
+log "自动清理悬空 Docker 镜像与 24 小时前构建缓存…"
+$SUDO docker image prune -f >/dev/null 2>&1 || true
+$SUDO docker builder prune -f --filter "until=24h" >/dev/null 2>&1 || true
+
 HTTPS_VERIFIED="false"
 SERVER_URL="http://${PUBLIC_IP:-127.0.0.1}:${PORT}"
 if [ -n "$DOMAIN" ]; then

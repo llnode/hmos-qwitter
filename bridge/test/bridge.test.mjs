@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BridgeStore } from '../src/store.mjs';
+import { BridgeStore, compactPayload, decodePayload, encodePayload } from '../src/store.mjs';
 import { rewriteHlsPlaylistForProxy, validateProxyMediaUrl } from '../src/mediaProxy.mjs';
 import {
   buildQwitterDeepLink,
@@ -370,6 +370,119 @@ test('CloudBrowserTranslator skips same-language posts, caches in SQLite, and en
     assert.equal(posts[0].translationLanguage, 'zh-Hans');
     assert.equal(missing.length, 1);
     assert.equal(missing[0].id, '4');
+
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SQLite payload compaction + deflate compression shrinks posts cleanly, preserves kv booleans, and migrates legacy TEXT rows', () => {
+  const fullPost = {
+    id: '90001',
+    rev: 0,
+    partial: false,
+    replyToId: '',
+    replyToHandle: '',
+    conversationId: '90001',
+    threadGroupId: '',
+    connectedAbove: false,
+    connectedBelow: false,
+    handle: 'qwitter_dev',
+    name: 'Qwitter Dev',
+    avatar: 'https://pbs.twimg.com/profile_images/1/a.jpg',
+    verified: true,
+    time: '5m',
+    createdAtMs: 1765000000000,
+    body: 'Testing SQLite payload compaction and raw deflate compression on realistic X timeline post payloads with links and metadata.',
+    truncated: false,
+    bodyLinks: [{ label: 'example.com', target: 'https://example.com' }],
+    tokens: [{ kind: 'text', text: 'Testing SQLite payload compaction' }],
+    translation: '',
+    translationLanguage: '',
+    sourceLanguage: '',
+    articlePath: '',
+    articleTitle: '',
+    articleCover: '',
+    photos: ['https://pbs.twimg.com/media/abc.jpg'],
+    photoRatios: [1.5],
+    video: false,
+    isGif: false,
+    videoPoster: '',
+    videoSources: [],
+    videoRatio: 0,
+    videoDuration: '',
+    videoDurationVerified: false,
+    quote: false,
+    quotedPost: null,
+    context: '',
+    replies: '12',
+    reposts: '34',
+    reposted: false,
+    likes: '567',
+    liked: true,
+    bookmarked: false,
+    bookmarks: '8',
+    views: '9.1K',
+  };
+
+  const rawJsonLen = Buffer.byteLength(JSON.stringify(fullPost), 'utf8');
+  const compacted = compactPayload(fullPost);
+  assert.equal('tokens' in compacted, false, 'Derived tokens array must be stripped');
+  assert.equal('replyToId' in compacted, false, 'Empty strings must be stripped');
+  assert.equal('video' in compacted, false, 'False booleans must be stripped');
+  assert.equal('rev' in compacted, false, 'Zero defaults must be stripped');
+  assert.equal('videoSources' in compacted, false, 'Empty arrays must be stripped');
+  assert.equal(compacted.verified, true);
+  assert.equal(compacted.liked, true);
+
+  const compactJsonLen = Buffer.byteLength(JSON.stringify(compacted), 'utf8');
+  const encodedBlob = encodePayload(fullPost, true);
+  assert.ok(encodedBlob instanceof Uint8Array, 'Large post encodes as raw deflate Uint8Array');
+  assert.ok(compactJsonLen < rawJsonLen * 0.72, `Compact JSON (${compactJsonLen}) should save >28% vs raw (${rawJsonLen})`);
+  assert.ok(encodedBlob.length < rawJsonLen * 0.58, `Deflated blob (${encodedBlob.length}) should save >42% vs raw (${rawJsonLen})`);
+
+  const decoded = decodePayload(encodedBlob);
+  assert.equal(decoded.id, '90001');
+  assert.equal(decoded.liked, true);
+  assert.deepEqual(decoded.photos, ['https://pbs.twimg.com/media/abc.jpg']);
+  // Legacy plain JSON text still decodes seamlessly
+  assert.equal(decodePayload(JSON.stringify(fullPost)).id, '90001');
+
+  const dir = mkdtempSync(join(tmpdir(), 'qyx-bridge-compact-'));
+  try {
+    const store = new BridgeStore(dir, { compressPayloads: true });
+    // Verify kv NEVER strips false/0 (required for X GraphQL features!)
+    store.saveGraphqlEndpoint('TestOp', {
+      queryId: 'qid1',
+      features: { flag_false: false, flag_true: true, count_zero: 0 },
+    });
+    const ep = store.getGraphqlEndpoints().TestOp;
+    assert.strictEqual(ep.features.flag_false, false);
+    assert.strictEqual(ep.features.count_zero, 0);
+
+    // Seed a legacy uncompressed TEXT row & force one-time migration
+    store.db.prepare(
+      'INSERT INTO feed_posts (tab, post_id, position, created_at_ms, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(0, '90001', 0, fullPost.createdAtMs, Date.now(), JSON.stringify(fullPost));
+    store.deleteKv('storage_compaction_v1');
+    const migratedCount = store.migrateLegacyPayloadsOnce();
+    assert.equal(migratedCount, 1);
+
+    const rowAfter = store.db.prepare('SELECT typeof(payload) AS tp, LENGTH(payload) AS len FROM feed_posts WHERE post_id = ?').get('90001');
+    assert.equal(rowAfter.tp, 'blob');
+    assert.ok(rowAfter.len < rawJsonLen * 0.58);
+
+    // Reading back + hydrating restores full PostData instance cleanly
+    const readBack = store.getFeedPosts(0, 10, 0);
+    assert.equal(readBack.length, 1);
+    const { FeedModels } = getNormalizers();
+    const hydrated = hydratePostList(readBack, FeedModels);
+    assert.equal(typeof hydrated[0].clone, 'function');
+    assert.equal(hydrated[0].id, '90001');
+    assert.equal(hydrated[0].liked, true);
+    assert.equal(hydrated[0].video, false);
+    assert.ok(hydrated[0].tokens.length > 0, 'finalizeTokens() recomputes tokens on hydration');
 
     store.close();
   } finally {
