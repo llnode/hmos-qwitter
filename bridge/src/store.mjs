@@ -10,7 +10,9 @@ export const PROFILES_MAX = 300;
 export const OWN_PROFILE_TAB_MAX = 400;
 export const OTHER_PROFILE_TAB_MAX = 120;
 export const DM_CONVS_MAX = 200;
-export const DM_MSGS_PER_CONV_MAX = 500;
+export const DM_MSGS_PER_CONV_MAX = 2000;
+export const TRANSLATIONS_MAX = 4000;
+export const EXPLORE_TABS_MAX = 12;
 export const DB_MAX_BYTES_GUARD = 900 * 1024 * 1024; // Keep SQLite strictly under 1 GB
 
 const DEFAULT_PUSH_CONFIG = {
@@ -87,6 +89,34 @@ export class BridgeStore {
         PRIMARY KEY (conv_id, msg_id)
       );
       CREATE INDEX IF NOT EXISTS idx_dm_msg_conv_ts ON dm_messages(conv_id, timestamp_ms ASC);
+
+      CREATE TABLE IF NOT EXISTS dm_conv_sync (
+        conv_id TEXT PRIMARY KEY,
+        min_entry_id TEXT NOT NULL DEFAULT '',
+        max_entry_id TEXT NOT NULL DEFAULT '',
+        fully_synced INTEGER NOT NULL DEFAULT 0,
+        pages_fetched INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS translations (
+        text_hash TEXT NOT NULL,
+        target_lang TEXT NOT NULL,
+        tweet_id TEXT NOT NULL DEFAULT '',
+        source_lang TEXT NOT NULL DEFAULT '',
+        translated_text TEXT NOT NULL DEFAULT '',
+        same_language INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (text_hash, target_lang)
+      );
+      CREATE INDEX IF NOT EXISTS idx_trans_tweet_lang ON translations(tweet_id, target_lang);
+      CREATE INDEX IF NOT EXISTS idx_trans_updated ON translations(updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS explore_cache (
+        tab TEXT PRIMARY KEY,
+        updated_at INTEGER NOT NULL,
+        payload TEXT NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS profiles (
         handle_lower TEXT PRIMARY KEY,
@@ -192,8 +222,10 @@ export class BridgeStore {
       DELETE FROM notifications;
       DELETE FROM dm_conversations;
       DELETE FROM dm_messages;
+      DELETE FROM dm_conv_sync;
       DELETE FROM profile_tab_posts;
       DELETE FROM profile_tab_meta;
+      DELETE FROM explore_cache;
     `);
   }
 
@@ -455,15 +487,78 @@ export class BridgeStore {
     this.db.prepare('UPDATE dm_conversations SET pushed_ts = ? WHERE conv_id = ?').run(Number(sortTs) || Date.now(), String(convId));
   }
 
-  getDmMessages(convId, limit = 150) {
-    const rows = this.db.prepare(
-      'SELECT payload FROM dm_messages WHERE conv_id = ? ORDER BY timestamp_ms ASC LIMIT ?'
-    ).all(String(convId), Math.max(1, Math.min(DM_MSGS_PER_CONV_MAX, limit)));
+  getDmMessages(convId, limit = 120, beforeTs = 0) {
+    const cid = String(convId);
+    const cleanLimit = Math.max(1, Math.min(DM_MSGS_PER_CONV_MAX, Number(limit) || 120));
+    const cleanBefore = Number(beforeTs) || 0;
+    const rows = cleanBefore > 0
+      ? this.db.prepare(
+          'SELECT payload FROM dm_messages WHERE conv_id = ? AND timestamp_ms < ? ORDER BY timestamp_ms DESC LIMIT ?'
+        ).all(cid, cleanBefore, cleanLimit)
+      : this.db.prepare(
+          'SELECT payload FROM dm_messages WHERE conv_id = ? ORDER BY timestamp_ms DESC LIMIT ?'
+        ).all(cid, cleanLimit);
     const out = [];
-    for (const r of rows) {
-      try { out.push(JSON.parse(r.payload)); } catch {}
+    for (let i = rows.length - 1; i >= 0; i--) {
+      try { out.push(JSON.parse(rows[i].payload)); } catch {}
     }
     return out;
+  }
+
+  getDmMessageCount(convId) {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM dm_messages WHERE conv_id = ?').get(String(convId));
+    return row ? Number(row.cnt) : 0;
+  }
+
+  hasDmMessagesBefore(convId, beforeTs) {
+    if (!beforeTs || beforeTs <= 0) return false;
+    const row = this.db.prepare(
+      'SELECT 1 AS has_row FROM dm_messages WHERE conv_id = ? AND timestamp_ms < ? LIMIT 1'
+    ).get(String(convId), Number(beforeTs));
+    return Boolean(row);
+  }
+
+  getDmSyncState(convId) {
+    const row = this.db.prepare(
+      'SELECT min_entry_id, max_entry_id, fully_synced, pages_fetched, updated_at FROM dm_conv_sync WHERE conv_id = ?'
+    ).get(String(convId));
+    if (!row) {
+      return {
+        minEntryId: '',
+        maxEntryId: '',
+        fullySynced: false,
+        pagesFetched: 0,
+        updatedAt: 0,
+      };
+    }
+    return {
+      minEntryId: String(row.min_entry_id || ''),
+      maxEntryId: String(row.max_entry_id || ''),
+      fullySynced: Number(row.fully_synced) === 1,
+      pagesFetched: Number(row.pages_fetched) || 0,
+      updatedAt: Number(row.updated_at) || 0,
+    };
+  }
+
+  setDmSyncState(convId, patch = {}) {
+    const cid = String(convId);
+    const prev = this.getDmSyncState(cid);
+    const minEntryId = patch.minEntryId !== undefined ? String(patch.minEntryId || '') : prev.minEntryId;
+    const maxEntryId = patch.maxEntryId !== undefined ? String(patch.maxEntryId || '') : prev.maxEntryId;
+    const fullySynced = patch.fullySynced !== undefined ? (patch.fullySynced ? 1 : 0) : (prev.fullySynced ? 1 : 0);
+    const pagesFetched = patch.pagesFetched !== undefined ? Number(patch.pagesFetched) || 0 : prev.pagesFetched;
+    const now = Date.now();
+    this.db.prepare(`
+      INSERT INTO dm_conv_sync (conv_id, min_entry_id, max_entry_id, fully_synced, pages_fetched, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(conv_id) DO UPDATE SET
+        min_entry_id = excluded.min_entry_id,
+        max_entry_id = excluded.max_entry_id,
+        fully_synced = excluded.fully_synced,
+        pages_fetched = excluded.pages_fetched,
+        updated_at = excluded.updated_at
+    `).run(cid, minEntryId, maxEntryId, fullySynced, pagesFetched, now);
+    return this.getDmSyncState(cid);
   }
 
   upsertDmMessages(convId, messages) {
@@ -620,6 +715,118 @@ export class BridgeStore {
   getProfilesCount() {
     const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM profiles').get();
     return row ? Number(row.cnt) : 0;
+  }
+
+  // ── Cloud Browser Translation Cache (auto-trimmed to 4,000 entries) ──
+  getTranslation(textHash, targetLang) {
+    if (!textHash || !targetLang) return null;
+    const row = this.db.prepare(
+      'SELECT tweet_id, source_lang, translated_text, same_language, updated_at FROM translations WHERE text_hash = ? AND target_lang = ?'
+    ).get(String(textHash), String(targetLang));
+    if (!row) return null;
+    return {
+      tweetId: String(row.tweet_id || ''),
+      sourceLang: String(row.source_lang || ''),
+      translatedText: String(row.translated_text || ''),
+      sameLanguage: Number(row.same_language) === 1,
+      updatedAt: Number(row.updated_at) || 0,
+    };
+  }
+
+  getTranslationByTweetId(tweetId, targetLang) {
+    if (!tweetId || !targetLang) return null;
+    const row = this.db.prepare(
+      'SELECT text_hash, source_lang, translated_text, same_language, updated_at FROM translations WHERE tweet_id = ? AND target_lang = ? ORDER BY updated_at DESC LIMIT 1'
+    ).get(String(tweetId), String(targetLang));
+    if (!row) return null;
+    return {
+      textHash: String(row.text_hash || ''),
+      sourceLang: String(row.source_lang || ''),
+      translatedText: String(row.translated_text || ''),
+      sameLanguage: Number(row.same_language) === 1,
+      updatedAt: Number(row.updated_at) || 0,
+    };
+  }
+
+  saveTranslation(textHash, targetLang, tweetId, sourceLang, translatedText, sameLanguage = false) {
+    if (!textHash || !targetLang) return;
+    this.db.prepare(`
+      INSERT INTO translations (text_hash, target_lang, tweet_id, source_lang, translated_text, same_language, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(text_hash, target_lang) DO UPDATE SET
+        tweet_id = CASE WHEN excluded.tweet_id != '' THEN excluded.tweet_id ELSE translations.tweet_id END,
+        source_lang = excluded.source_lang,
+        translated_text = excluded.translated_text,
+        same_language = excluded.same_language,
+        updated_at = excluded.updated_at
+    `).run(
+      String(textHash),
+      String(targetLang),
+      String(tweetId || ''),
+      String(sourceLang || ''),
+      String(translatedText || ''),
+      sameLanguage ? 1 : 0,
+      Date.now()
+    );
+    this.db.prepare(`
+      DELETE FROM translations WHERE rowid NOT IN (
+        SELECT rowid FROM translations ORDER BY updated_at DESC LIMIT ?
+      )
+    `).run(TRANSLATIONS_MAX);
+  }
+
+  getTranslationsCount() {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM translations').get();
+    return row ? Number(row.cnt) : 0;
+  }
+
+  findCachedPostBody(tweetId) {
+    const cleanId = String(tweetId || '').replace(/[^0-9]/g, '');
+    if (!cleanId) return '';
+    const f = this.db.prepare('SELECT payload FROM feed_posts WHERE post_id = ? LIMIT 1').get(cleanId);
+    if (f) {
+      try {
+        const p = JSON.parse(f.payload);
+        if (p && p.body) return String(p.body);
+      } catch {}
+    }
+    const th = this.getThread(cleanId);
+    if (th && th.data && th.data.focal && th.data.focal.body) {
+      return String(th.data.focal.body);
+    }
+    const pr = this.db.prepare('SELECT payload FROM profile_tab_posts WHERE post_id = ? LIMIT 1').get(cleanId);
+    if (pr) {
+      try {
+        const p = JSON.parse(pr.payload);
+        if (p && p.body) return String(p.body);
+      } catch {}
+    }
+    return '';
+  }
+
+  // ── Official Explore / Default Search Page Cache ────────────────────
+  getExploreCache(tab = 'for_you') {
+    const cleanTab = String(tab || 'for_you').toLowerCase().trim() || 'for_you';
+    const row = this.db.prepare('SELECT updated_at, payload FROM explore_cache WHERE tab = ?').get(cleanTab);
+    if (!row) return null;
+    try {
+      return { updatedAt: Number(row.updated_at) || 0, data: JSON.parse(row.payload) };
+    } catch {
+      return null;
+    }
+  }
+
+  saveExploreCache(tab, payload) {
+    const cleanTab = String(tab || 'for_you').toLowerCase().trim() || 'for_you';
+    this.db.prepare(`
+      INSERT INTO explore_cache (tab, updated_at, payload) VALUES (?, ?, ?)
+      ON CONFLICT(tab) DO UPDATE SET updated_at = excluded.updated_at, payload = excluded.payload
+    `).run(cleanTab, Date.now(), JSON.stringify(payload));
+    this.db.prepare(`
+      DELETE FROM explore_cache WHERE tab NOT IN (
+        SELECT tab FROM explore_cache ORDER BY updated_at DESC LIMIT ?
+      )
+    `).run(EXPLORE_TABS_MAX);
   }
 
   // ── Push Log (auto-trimmed to 500 most recent) ──────────────────────

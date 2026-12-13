@@ -1380,12 +1380,20 @@ export function parseTimelineGraphQL(op: string, rawJson: string): TimelineBatch
   for (let i = 0; i < instructions.length; i++) {
     const inst = asMap(instructions[i]);
     if (!inst) continue;
-    const instType = getStr(inst, 'type');
+    const instType = getStr(inst, 'type') || getStr(inst, '__typename');
 
     if (instType === 'TimelinePinEntry' || instType === 'TimelineReplaceEntry') {
       const entry = getMap(inst, 'entry');
       const entryId = getStr(entry, 'entryId');
       const content = getMap(entry, 'content');
+      const repType = getStr(content, 'entryType') || getStr(content, '__typename');
+      if (repType === 'TimelineTimelineCursor' || repType === 'TimelineCursor' || entryId.startsWith('cursor-')) {
+        const cursorType = getStr(content, 'cursorType') || getStr(content, 'cursor_type');
+        const value = getStr(content, 'value');
+        if (cursorType === 'Bottom' && value) batch.bottomCursor = value;
+        else if (cursorType === 'Top' && value) batch.topCursor = value;
+        continue;
+      }
       const itemContent = getMap(content, 'itemContent') || getMap(content, 'content');
       if (itemContent && !isPromotedItem(itemContent, entryId)) {
         const tweetRes = extractTweetResultFromItemContent(itemContent);
@@ -1428,7 +1436,7 @@ export function parseTimelineGraphQL(op: string, rawJson: string): TimelineBatch
       if (entryType === 'TimelineTimelineCursor' || entryType === 'TimelineCursor' ||
           entryId.startsWith('cursor-')) {
         diagCursors++;
-        const cursorType = getStr(content, 'cursorType');
+        const cursorType = getStr(content, 'cursorType') || getStr(content, 'cursor_type');
         const value = getStr(content, 'value');
         if (cursorType === 'Bottom') batch.bottomCursor = value;
         else if (cursorType === 'Top') batch.topCursor = value;
@@ -1659,8 +1667,8 @@ export function parseTweetDetailGraphQL(focalId: string, rawJson: string, existi
       const entryType = getStr(content, 'entryType') || getStr(content, '__typename');
 
       if (entryType === 'TimelineTimelineCursor' || entryType === 'TimelineCursor' || entryId.startsWith('cursor-')) {
-        const cursorType = getStr(content, 'cursorType');
-        if (cursorType === 'Bottom' || cursorType === 'ShowMoreThreads') {
+        const cursorType = getStr(content, 'cursorType') || getStr(content, 'cursor_type');
+        if (cursorType === 'Bottom' || cursorType === 'ShowMore' || cursorType === 'ShowMoreThreads') {
           bottomCursor = getStr(content, 'value');
         }
         continue;

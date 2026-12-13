@@ -12,6 +12,12 @@ import {
   shouldNotifyItem,
 } from '../src/pushDispatcher.mjs';
 import { getNormalizers, hydratePostList } from '../src/normalizerLoader.mjs';
+import {
+  CloudBrowserTranslator,
+  isAlreadyTargetLanguage,
+  isSameLanguagePair,
+  normalizeTargetLanguage,
+} from '../src/translator.mjs';
 
 test('BridgeStore persists session, feed posts, notifications, and push config', () => {
   const dir = mkdtempSync(join(tmpdir(), 'qyx-bridge-test-'));
@@ -248,4 +254,125 @@ test('Q Push dispatcher builds qwitter:// deep links and supports QID Bearer pus
   const body = JSON.parse(calls[0].opts.body);
   assert.equal(body.url, 'qwitter://chat/1-2');
   assert.equal(body.category, 'IM');
+});
+
+test('BridgeStore DM newest-first pagination, beforeTs cursor, dm_conv_sync, translations & explore cache', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qyx-bridge-v13-'));
+  try {
+    const store = new BridgeStore(dir);
+
+    // 1. DM messages: newest-first slice (returned ascending) + beforeTs older pagination
+    const msgs = [];
+    for (let i = 1; i <= 25; i++) {
+      msgs.push({ id: String(1000 + i), conversationId: 'conv-1', text: `msg ${i}`, timestampMs: i * 1000 });
+    }
+    store.upsertDmMessages('conv-1', msgs);
+    assert.equal(store.getDmMessageCount('conv-1'), 25);
+
+    const latest10 = store.getDmMessages('conv-1', 10, 0);
+    assert.equal(latest10.length, 10);
+    assert.equal(latest10[0].id, '1016');
+    assert.equal(latest10[9].id, '1025');
+    assert.equal(store.hasDmMessagesBefore('conv-1', latest10[0].timestampMs), true);
+
+    const older10 = store.getDmMessages('conv-1', 10, latest10[0].timestampMs);
+    assert.equal(older10.length, 10);
+    assert.equal(older10[0].id, '1006');
+    assert.equal(older10[9].id, '1015');
+
+    const oldest5 = store.getDmMessages('conv-1', 10, older10[0].timestampMs);
+    assert.equal(oldest5.length, 5);
+    assert.equal(oldest5[0].id, '1001');
+    assert.equal(store.hasDmMessagesBefore('conv-1', oldest5[0].timestampMs), false);
+
+    // dm_conv_sync state
+    const sync0 = store.getDmSyncState('conv-1');
+    assert.equal(sync0.fullySynced, false);
+    const sync1 = store.setDmSyncState('conv-1', { minEntryId: '500', maxEntryId: '999', pagesFetched: 3 });
+    assert.equal(sync1.minEntryId, '500');
+    assert.equal(sync1.pagesFetched, 3);
+    assert.equal(sync1.fullySynced, false);
+    const sync2 = store.setDmSyncState('conv-1', { fullySynced: true });
+    assert.equal(sync2.fullySynced, true);
+    assert.equal(sync2.minEntryId, '500');
+
+    // 2. Translations table & lookup by tweetId
+    store.saveTranslation('hash_abc', 'zh-Hans', '999001', 'en', '你好世界', false);
+    assert.equal(store.getTranslationsCount(), 1);
+    const hit = store.getTranslation('hash_abc', 'zh-Hans');
+    assert.equal(hit.translatedText, '你好世界');
+    assert.equal(hit.sameLanguage, false);
+    const byId = store.getTranslationByTweetId('999001', 'zh-Hans');
+    assert.equal(byId.translatedText, '你好世界');
+
+    // 3. Explore cache
+    store.saveExploreCache('for_you', {
+      tab: 'for_you',
+      trends: [{ id: 't1', rank: 1, title: '#AI', category: '科技', query: '#AI' }],
+      posts: [],
+    });
+    const exp = store.getExploreCache('for_you');
+    assert.ok(exp);
+    assert.equal(exp.data.trends.length, 1);
+    assert.equal(exp.data.trends[0].title, '#AI');
+
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CloudBrowserTranslator skips same-language posts, caches in SQLite, and enriches PostData inline', async () => {
+  assert.equal(normalizeTargetLanguage('zh-CN'), 'zh-Hans');
+  assert.equal(normalizeTargetLanguage('zh-TW'), 'zh-Hant');
+  assert.equal(normalizeTargetLanguage('ja'), 'ja');
+  assert.equal(isAlreadyTargetLanguage('今天天气真好 https://t.co/abc @alice', 'zh-Hans'), true);
+  assert.equal(isAlreadyTargetLanguage('Apple released a new HarmonyOS tool today!', 'zh-Hans'), false);
+  assert.equal(isSameLanguagePair('zh-CN', 'zh-Hans'), true);
+  assert.equal(isSameLanguagePair('en', 'zh-Hans'), false);
+
+  const dir = mkdtempSync(join(tmpdir(), 'qyx-bridge-tr-'));
+  try {
+    const store = new BridgeStore(dir);
+    const tr = new CloudBrowserTranslator(store);
+    let chromeCalls = 0;
+    tr.translateBatchChrome = async (texts) => {
+      chromeCalls++;
+      return texts.map((t) => ({ text: '译:' + t, sourceLang: 'en' }));
+    };
+
+    const res1 = await tr.translateItems([
+      { id: '1', text: 'Hello from Silicon Valley' },
+      { id: '2', text: '这是一条中文推文不需要翻译' },
+      { id: '3', text: 'Hello from Silicon Valley' }, // duplicate text deduped in same batch
+    ], 'zh-Hans');
+    assert.equal(res1.ok, true);
+    assert.equal(chromeCalls, 1, 'Should call browser engine once for deduped non-Chinese text');
+    const byId1 = new Map(res1.translations.map((x) => [x.id, x]));
+    assert.equal(byId1.get('1').translation, '译:Hello from Silicon Valley');
+    assert.equal(byId1.get('2').sameLanguage, true);
+    assert.equal(byId1.get('2').translation, '');
+    assert.equal(byId1.get('3').translation, '译:Hello from Silicon Valley');
+
+    // Second call must hit SQLite cache with zero upstream calls!
+    const res2 = await tr.translateItems([{ id: '1', text: 'Hello from Silicon Valley' }], 'zh-Hans');
+    assert.equal(chromeCalls, 1);
+    assert.equal(res2.translations[0].fromCache, true);
+    assert.equal(res2.translations[0].translation, '译:Hello from Silicon Valley');
+
+    // Inline post enrichment
+    const posts = [
+      { id: '1', body: 'Hello from Silicon Valley', translation: '', translationLanguage: '' },
+      { id: '4', body: 'Uncached English tweet', translation: '', translationLanguage: '' },
+    ];
+    const missing = tr.applyCachedTranslationsToPosts(posts, 'zh-Hans');
+    assert.equal(posts[0].translation, '译:Hello from Silicon Valley');
+    assert.equal(posts[0].translationLanguage, 'zh-Hans');
+    assert.equal(missing.length, 1);
+    assert.equal(missing[0].id, '4');
+
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

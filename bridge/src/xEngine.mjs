@@ -9,10 +9,12 @@ import {
   shouldNotifyItem,
 } from './pushDispatcher.mjs';
 import {
+  DM_MSGS_PER_CONV_MAX,
   FEED_MAX_POSTS_PER_TAB,
   OTHER_PROFILE_TAB_MAX,
   OWN_PROFILE_TAB_MAX,
 } from './store.mjs';
+import { CloudBrowserTranslator, normalizeTargetLanguage } from './translator.mjs';
 
 const X_ORIGIN = 'https://x.com';
 const X_PUBLIC_BEARER =
@@ -25,6 +27,247 @@ const DM_COMMON_QUERY =
   '&dm_secret_conversations_enabled=false&krs_registration_enabled=true&cards_platform=Web-12&include_cards=1' +
   '&include_ext_alt_text=true&include_ext_limited_action_results=true&include_quote_count=true&include_reply_count=1' +
   '&tweet_mode=extended&include_ext_views=true&supports_reactions=true&include_ext_edit_control=true';
+
+const GUIDE_COMMON_QUERY =
+  'include_profile_interstitial_type=1&include_blocking=1&include_blocked_by=1&include_followed_by=1' +
+  '&include_want_retweets=1&include_mute_edge=1&include_can_dm=1&include_can_media_tag=1' +
+  '&include_ext_is_blue_verified=1&include_ext_verified_type=1&include_ext_profile_image_shape=1' +
+  '&skip_status=1&cards_platform=Web-12&include_cards=1&include_ext_alt_text=true' +
+  '&include_ext_limited_action_results=true&include_quote_count=true&include_reply_count=1' +
+  '&tweet_mode=extended&include_ext_views=true&include_entities=true&include_user_entities=true' +
+  '&include_ext_media_color=true&include_ext_media_availability=true&include_ext_sensitive_media_warning=true' +
+  '&send_error_codes=true&simple_quoted_tweet=true&count=25&include_page_configuration=true&entity_tokens=false';
+
+const EXPLORE_TABS_META = [
+  { id: 'for_you', label: '为你推荐' },
+  { id: 'trending', label: '趋势' },
+  { id: 'news', label: '新闻' },
+  { id: 'sports', label: '体育' },
+  { id: 'entertainment', label: '娱乐' },
+];
+
+function extractDmConversationTimelineMeta(bodyText) {
+  try {
+    const parsed = JSON.parse(bodyText);
+    const ct = parsed?.conversation_timeline;
+    if (!ct || typeof ct !== 'object') return null;
+    return {
+      status: String(ct.status || ''),
+      minEntryId: String(ct.min_entry_id || ''),
+      maxEntryId: String(ct.max_entry_id || ''),
+      entriesCount: Array.isArray(ct.entries) ? ct.entries.length : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function compareNumericId(a, b) {
+  const sa = String(a || '').replace(/[^0-9]/g, '');
+  const sb = String(b || '').replace(/[^0-9]/g, '');
+  if (!sa && !sb) return 0;
+  if (!sa) return 1;
+  if (!sb) return -1;
+  try {
+    const ba = BigInt(sa);
+    const bb = BigInt(sb);
+    return ba < bb ? -1 : (ba > bb ? 1 : 0);
+  } catch {
+    return sa.localeCompare(sb);
+  }
+}
+
+function decrementNumericId(idStr) {
+  const clean = String(idStr || '').replace(/[^0-9]/g, '');
+  if (!clean) return '';
+  try {
+    const n = BigInt(clean);
+    if (n <= 1n) return '';
+    return (n - 1n).toString();
+  } catch {
+    return '';
+  }
+}
+
+function decodeSearchQueryFromUrl(rawUrl, fallback = '') {
+  const u = String(rawUrl || '').trim();
+  if (u) {
+    try {
+      const m = u.match(/[?&]q(?:uery)?=([^&#]+)/i);
+      if (m && m[1]) {
+        return decodeURIComponent(m[1].replace(/\+/g, ' ')).trim();
+      }
+    } catch {}
+  }
+  return String(fallback || '').trim();
+}
+
+function parseGuideExploreJson(rawText) {
+  const trends = [];
+  let hero = null;
+  let sectionTitle = '';
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { sectionTitle, hero, trends };
+  }
+  const instructions = Array.isArray(parsed?.timeline?.instructions) ? parsed.timeline.instructions : [];
+  const entries = [];
+  for (const ins of instructions) {
+    if (Array.isArray(ins?.addEntries?.entries)) entries.push(...ins.addEntries.entries);
+    if (ins?.replaceEntry?.entry) entries.push(ins.replaceEntry.entry);
+  }
+
+  let autoRank = 1;
+  const pushTrend = (rawTrend, entryId = '') => {
+    if (!rawTrend || typeof rawTrend !== 'object') return;
+    if (rawTrend.promotedMetadata) return; // skip ads
+    const title = String(rawTrend.name || '').trim();
+    if (!title) return;
+    const rankNum = Number(rawTrend.rank) || autoRank++;
+    const metaObj = rawTrend.trendMetadata || {};
+    const category = String(metaObj.domainContext || '').trim();
+    const metaDesc = String(metaObj.metaDescription || '').trim();
+    const grouped = Array.isArray(rawTrend.groupedTrends)
+      ? rawTrend.groupedTrends.map((g) => String(g?.name || '').trim()).filter(Boolean)
+      : [];
+    let meta = metaDesc;
+    if (!meta && grouped.length > 0) {
+      meta = '相关: ' + grouped.slice(0, 3).join(' · ');
+    }
+    const query = decodeSearchQueryFromUrl(rawTrend.url?.url || metaObj.url?.url || '', title);
+    trends.push({
+      id: String(entryId || `trend-${rankNum}-${title}`),
+      rank: rankNum,
+      category: category || '趋势',
+      title,
+      meta,
+      query: query || title,
+      thumbnail: '',
+    });
+  };
+
+  const pushEvent = (ev, entryId = '') => {
+    if (!ev || typeof ev !== 'object') return;
+    const title = String(ev.title || '').trim();
+    if (!title) return;
+    const category = String(ev.supportingText || ev.timeString || '热点事件').trim();
+    const thumb = String(ev.image?.url || '').trim();
+    const query = decodeSearchQueryFromUrl(ev.url?.url || '', title);
+    const item = {
+      id: String(entryId || `event-${title.slice(0, 24)}`),
+      rank: 0,
+      category,
+      title,
+      meta: String(ev.timeString || '').trim(),
+      query: query || title,
+      thumbnail: thumb,
+    };
+    if (!hero && thumb) {
+      hero = item;
+    } else {
+      trends.push(item);
+    }
+  };
+
+  for (const e of entries) {
+    const content = e?.content;
+    if (!content) continue;
+    const single = content.item?.content;
+    if (single?.trend) pushTrend(single.trend, e.entryId);
+    if (single?.eventSummary) pushEvent(single.eventSummary, e.entryId);
+    if (single?.tile?.content?.standard) {
+      const st = single.tile.content.standard;
+      if (st.title) {
+        pushEvent({
+          title: st.title,
+          supportingText: st.badge?.text || '焦点',
+          image: single.tile.image,
+          url: single.tile.url,
+        }, e.entryId);
+      }
+    }
+    if (content.timelineModule) {
+      if (!sectionTitle && content.timelineModule.header?.text) {
+        sectionTitle = String(content.timelineModule.header.text).trim();
+      }
+      const modItems = Array.isArray(content.timelineModule.items) ? content.timelineModule.items : [];
+      for (const mi of modItems) {
+        const mc = mi?.item?.content;
+        if (!mc) continue;
+        if (mc.trend) pushTrend(mc.trend, mi.entryId);
+        if (mc.eventSummary) pushEvent(mc.eventSummary, mi.entryId);
+      }
+    }
+  }
+  return { sectionTitle, hero, trends };
+}
+
+function parseExploreSidebarGraphQL(rawText) {
+  const trends = [];
+  let hero = null;
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { hero, trends };
+  }
+  const instructions = parsed?.data?.explore_sidebar?.timeline?.instructions || [];
+  for (const ins of instructions) {
+    const entries = Array.isArray(ins?.entries) ? ins.entries : [];
+    for (const e of entries) {
+      const items = Array.isArray(e?.content?.items) ? e.content.items : [];
+      for (const it of items) {
+        const c = it?.item?.content || it?.item?.itemContent;
+        if (!c || typeof c !== 'object') continue;
+        if (c.promotedMetadata || c.promoted_metadata) continue;
+        if (c.__typename === 'TimelineTrend' && c.name) {
+          const title = String(c.name).trim();
+          const meta = String(c.trend_metadata?.meta_description || c.description || '').trim();
+          const category = String(c.trend_metadata?.domain_context || '热门趋势').trim();
+          const query = decodeSearchQueryFromUrl(c.trend_url?.url || '', title);
+          trends.push({
+            id: String(it.entry_id || `sidebar-${title}`),
+            rank: 0,
+            category,
+            title,
+            meta,
+            query: query || title,
+            thumbnail: '',
+          });
+        } else if (c.__typename === 'TimelineEventSummary' && c.title) {
+          const title = String(c.title).trim();
+          const thumb = String(c.image?.url || '').trim();
+          const item = {
+            id: String(it.entry_id || `sidebar-ev-${title.slice(0, 20)}`),
+            rank: 0,
+            category: String(c.supporting_text || '焦点新闻').trim(),
+            title,
+            meta: String(c.time_string || '').trim(),
+            query: decodeSearchQueryFromUrl(c.url?.url || '', title),
+            thumbnail: thumb,
+          };
+          if (!hero && thumb) hero = item;
+          else trends.push(item);
+        }
+      }
+    }
+  }
+  return { hero, trends };
+}
+
+function collectReplyTreePosts(nodes, out = []) {
+  if (!Array.isArray(nodes)) return out;
+  for (const n of nodes) {
+    if (!n) continue;
+    if (n.post) out.push(n.post);
+    if (Array.isArray(n.children) && n.children.length > 0) {
+      collectReplyTreePosts(n.children, out);
+    }
+  }
+  return out;
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -159,6 +402,9 @@ export class XBridgeEngine {
     this.bgRefreshInFlight = [false, false];
     this.userIdByHandle = new Map();
     this.cloudLogin = null;
+    this.translator = new CloudBrowserTranslator(store);
+    this.dmBackfillInFlight = new Set();
+    this.exploreRefreshInFlight = new Set();
   }
 
   startSchedulers() {
@@ -1122,8 +1368,90 @@ export class XBridgeEngine {
     });
   }
 
+  // ── Cloud Browser Translation (zero CAPTCHA, SQLite cached) ────────
+  rememberPreferredTranslateLang(rawLang) {
+    const clean = normalizeTargetLanguage(rawLang);
+    if (clean) {
+      const prev = this.store.getKv('preferred_translate_lang', '');
+      if (prev !== clean) {
+        this.store.setKv('preferred_translate_lang', clean);
+      }
+    }
+    return clean;
+  }
+
+  enrichPostsWithTranslation(posts, rawLang, warmMissing = true) {
+    const cleanLang = this.rememberPreferredTranslateLang(rawLang);
+    if (!cleanLang || !Array.isArray(posts) || posts.length === 0) return;
+    const missing = this.translator.applyCachedTranslationsToPosts(posts, cleanLang);
+    if (warmMissing && missing.length > 0) {
+      this.translator.warmTranslationsAsync(missing, cleanLang);
+    }
+  }
+
+  enrichThreadWithTranslation(threadPayload, rawLang, warmMissing = true) {
+    const cleanLang = this.rememberPreferredTranslateLang(rawLang);
+    if (!cleanLang || !threadPayload) return;
+    const allPosts = [];
+    if (threadPayload.focal) allPosts.push(threadPayload.focal);
+    if (Array.isArray(threadPayload.ancestors)) allPosts.push(...threadPayload.ancestors);
+    if (Array.isArray(threadPayload.roots)) collectReplyTreePosts(threadPayload.roots, allPosts);
+    if (allPosts.length > 0) {
+      this.enrichPostsWithTranslation(allPosts, cleanLang, warmMissing);
+    }
+  }
+
+  async translatePosts({ items = [], targetLang = '' } = {}) {
+    const cleanLang = this.rememberPreferredTranslateLang(targetLang);
+    if (!cleanLang) throw new Error('invalid_target_lang');
+    return await this.translator.translateItems(items, cleanLang);
+  }
+
+  async translateTweetById(tweetId, targetLang, fallbackText = '') {
+    const cleanId = String(tweetId || '').replace(/[^0-9]/g, '');
+    const cleanLang = this.rememberPreferredTranslateLang(targetLang);
+    if (!cleanId) throw new Error('invalid_tweet_id');
+    if (!cleanLang) throw new Error('invalid_target_lang');
+
+    let text = String(fallbackText || '').trim();
+    if (!text) {
+      const byTweet = this.store.getTranslationByTweetId(cleanId, cleanLang);
+      if (byTweet) {
+        return {
+          ok: true,
+          id: cleanId,
+          translation: byTweet.sameLanguage ? '' : byTweet.translatedText,
+          translationLanguage: cleanLang,
+          sourceLanguage: byTweet.sourceLang,
+          sameLanguage: byTweet.sameLanguage,
+          fromCache: true,
+        };
+      }
+      text = this.store.findCachedPostBody(cleanId);
+    }
+    if (!text) {
+      const detail = await this.fetchTweetDetail(cleanId, { refresh: false }).catch(() => null);
+      if (detail && detail.focal && detail.focal.body) {
+        text = String(detail.focal.body).trim();
+      }
+    }
+    if (!text) {
+      throw new Error('tweet_text_not_found');
+    }
+    const batch = await this.translator.translateItems([{ id: cleanId, text }], cleanLang);
+    const first = batch.translations[0] || {
+      id: cleanId,
+      translation: '',
+      translationLanguage: cleanLang,
+      sourceLanguage: '',
+      sameLanguage: true,
+      fromCache: false,
+    };
+    return { ok: true, engine: batch.engine, ...first };
+  }
+
   // ── Home Feed (up to 4,000 posts/tab, pure HTTP GraphQL fast path + Firefox fallback) ──
-  async fetchHome(tab = 0, { refresh = false, loadMore = false, limit = 60, offset = 0 } = {}) {
+  async fetchHome(tab = 0, { refresh = false, loadMore = false, limit = 60, offset = 0, translateLang = '' } = {}) {
     const cleanTab = tab === 1 ? 1 : 0;
     const cached = this.store.getFeedPosts(cleanTab, limit, offset);
     const updatedAt = this.store.getFeedUpdatedAt(cleanTab);
@@ -1137,6 +1465,7 @@ export class XBridgeEngine {
           .catch(() => {})
           .finally(() => { this.bgRefreshInFlight[cleanTab] = false; });
       }
+      this.enrichPostsWithTranslation(cached, translateLang, true);
       return {
         tab: cleanTab,
         posts: cached,
@@ -1149,6 +1478,7 @@ export class XBridgeEngine {
 
     // If paginating within already-cached SQLite items, serve instantly without network round-trip
     if (loadMore && offset > 0 && cached.length >= Math.min(20, limit)) {
+      this.enrichPostsWithTranslation(cached, translateLang, true);
       return {
         tab: cleanTab,
         posts: cached,
@@ -1159,7 +1489,9 @@ export class XBridgeEngine {
       };
     }
 
-    return await this.fetchHomeLive(cleanTab, loadMore, limit, offset);
+    const liveRes = await this.fetchHomeLive(cleanTab, loadMore, limit, offset);
+    this.enrichPostsWithTranslation(liveRes.posts, translateLang, true);
+    return liveRes;
   }
 
   mergeAndSaveHomeEvents(cleanTab, events, loadMore, limit, offset) {
@@ -1324,12 +1656,14 @@ export class XBridgeEngine {
   }
 
   // ── Tweet Detail / Comments (~300-600ms HTTP GraphQL fast path, zero 8s wait!) ──
-  async fetchTweetDetail(tweetId, { refresh = false } = {}) {
+  async fetchTweetDetail(tweetId, { refresh = false, translateLang = '' } = {}) {
     const cleanId = String(tweetId || '').replace(/[^0-9]/g, '');
     if (!cleanId) throw new Error('invalid_tweet_id');
     const cached = this.store.getThread(cleanId);
     if (!refresh && cached && Date.now() - cached.updatedAt < 60 * 1000) {
-      return { ...cached.data, fromCache: true };
+      const payload = { ...cached.data, fromCache: true };
+      this.enrichThreadWithTranslation(payload, translateLang, true);
+      return payload;
     }
 
     // 1. Fast path (~350ms, concurrent, zero browser lock): pure HTTP TweetDetail GraphQL!
@@ -1358,6 +1692,7 @@ export class XBridgeEngine {
           bottomCursor: thread.bottomCursor || '',
         };
         this.store.saveThread(cleanId, payload);
+        this.enrichThreadWithTranslation(payload, translateLang, true);
         return { ...payload, fromCache: false, fastPath: true };
       }
     }
@@ -1394,7 +1729,11 @@ export class XBridgeEngine {
       }
       await this.persistContextCookies();
       if (!thread.focal && (!thread.roots || thread.roots.length === 0)) {
-        if (cached) return { ...cached.data, fromCache: true };
+        if (cached) {
+          const fallbackPayload = { ...cached.data, fromCache: true };
+          this.enrichThreadWithTranslation(fallbackPayload, translateLang, true);
+          return fallbackPayload;
+        }
         throw new Error('tweet_detail_unavailable');
       }
       const payload = {
@@ -1405,6 +1744,7 @@ export class XBridgeEngine {
         bottomCursor: thread.bottomCursor || '',
       };
       this.store.saveThread(cleanId, payload);
+      this.enrichThreadWithTranslation(payload, translateLang, true);
       return { ...payload, fromCache: false };
     });
   }
@@ -1451,7 +1791,7 @@ export class XBridgeEngine {
     return Boolean(own && cleanHandle && own === cleanHandle.toLowerCase());
   }
 
-  async fetchProfile(handle, { tab = 0, refresh = false, loadMore = false, offset = 0, limit = 60 } = {}) {
+  async fetchProfile(handle, { tab = 0, refresh = false, loadMore = false, offset = 0, limit = 60, translateLang = '' } = {}) {
     const cleanHandle = String(handle || '').replace(/^@/, '').trim();
     if (!cleanHandle) throw new Error('invalid_handle');
     const cleanTab = [0, 1, 2, 3].includes(Number(tab)) ? Number(tab) : 0;
@@ -1470,6 +1810,7 @@ export class XBridgeEngine {
       if (Date.now() - cachedMeta.updatedAt > staleMs && !this.busy) {
         this.fetchProfileLive(cleanHandle, cleanTab, { loadMore: false, maxKeep }).catch(() => {});
       }
+      this.enrichPostsWithTranslation(cachedPosts, translateLang, true);
       return {
         profile: cachedProfile.data,
         posts: cachedPosts,
@@ -1482,6 +1823,7 @@ export class XBridgeEngine {
 
     // If loadMore slice is already satisfied by pre-cached SQLite rows (e.g. own profile 400 posts!), serve instantly!
     if (loadMore && cleanOffset > 0 && cachedPosts.length >= Math.min(20, cleanLimit)) {
+      this.enrichPostsWithTranslation(cachedPosts, translateLang, true);
       return {
         profile: cachedProfile ? cachedProfile.data : null,
         posts: cachedPosts,
@@ -1497,9 +1839,11 @@ export class XBridgeEngine {
     const slice = this.store.getProfileTabPosts(cleanHandle, cleanTab, cleanLimit, cleanOffset);
     const afterTotal = this.store.getProfileTabCount(cleanHandle, cleanTab);
     const afterMeta = this.store.getProfileTabMeta(cleanHandle, cleanTab);
+    const outPosts = slice.length > 0 ? slice : live.posts;
+    this.enrichPostsWithTranslation(outPosts, translateLang, true);
     return {
       profile: live.profile || (cachedProfile ? cachedProfile.data : null),
-      posts: slice.length > 0 ? slice : live.posts,
+      posts: outPosts,
       totalCached: afterTotal,
       bottomCursor: afterMeta.bottomCursor || live.bottomCursor || '',
       hasMore: cleanOffset + slice.length < afterTotal || Boolean(afterMeta.bottomCursor || live.bottomCursor),
@@ -1667,7 +2011,7 @@ export class XBridgeEngine {
   }
 
   // ── Search (~350-650ms HTTP GraphQL fast path + Firefox fallback) ───
-  async fetchSearch(query, { mode = 'top', loadMore = false, cursor = '' } = {}) {
+  async fetchSearch(query, { mode = 'top', loadMore = false, cursor = '', translateLang = '' } = {}) {
     const q = String(query || '').trim();
     if (!q) throw new Error('empty_query');
     const productMap = { top: 'Top', latest: 'Latest', people: 'People', videos: 'Media', photos: 'Media' };
@@ -1691,8 +2035,10 @@ export class XBridgeEngine {
     if (direct) {
       const batch = this.norm.GraphQLNormalizer.parseTimelineGraphQL('SearchTimeline', direct.body);
       if (batch && ((batch.posts && batch.posts.length > 0) || (batch.users && batch.users.length > 0))) {
+        const posts = batch.posts || [];
+        this.enrichPostsWithTranslation(posts, translateLang, true);
         return {
-          posts: batch.posts || [],
+          posts,
           users: batch.users || [],
           bottomCursor: batch.bottomCursor || '',
           fastPath: true,
@@ -1734,8 +2080,169 @@ export class XBridgeEngine {
           if (batch.bottomCursor) bottomCursor = batch.bottomCursor;
         }
       }
+      this.enrichPostsWithTranslation(posts, translateLang, true);
       return { posts, users, bottomCursor, fastPath: false };
     });
+  }
+
+  // ── Official X Explore / Default Search Discovery API (5 tabs, SQLite SWR cached) ──
+  async fetchExplore({ tab = 'for_you', refresh = false, translateLang = '' } = {}) {
+    const validTabs = new Set(['for_you', 'trending', 'news', 'sports', 'entertainment']);
+    const cleanTab = validTabs.has(String(tab || '').toLowerCase()) ? String(tab).toLowerCase() : 'for_you';
+    const cached = this.store.getExploreCache(cleanTab);
+    const cacheTtlMs = 5 * 60 * 1000;
+
+    if (!refresh && cached && cached.data && ((cached.data.trends && cached.data.trends.length > 0) || (cached.data.posts && cached.data.posts.length > 0))) {
+      const stale = Date.now() - cached.updatedAt > cacheTtlMs;
+      if (stale && !this.exploreRefreshInFlight.has(cleanTab)) {
+        this.exploreRefreshInFlight.add(cleanTab);
+        this.fetchExploreLive(cleanTab)
+          .catch(() => {})
+          .finally(() => { this.exploreRefreshInFlight.delete(cleanTab); });
+      }
+      const out = {
+        ...cached.data,
+        posts: Array.isArray(cached.data.posts) ? cached.data.posts.map((p) => ({ ...p })) : [],
+        updatedAt: cached.updatedAt,
+        fromCache: true,
+      };
+      this.enrichPostsWithTranslation(out.posts, translateLang, true);
+      return out;
+    }
+
+    const live = await this.fetchExploreLive(cleanTab);
+    this.enrichPostsWithTranslation(live.posts, translateLang, true);
+    return live;
+  }
+
+  async fetchGuideTabRaw(extraParams) {
+    const headers = this.buildHttpHeaders(`${X_ORIGIN}/explore`);
+    if (!headers) return null;
+    try {
+      const url = `${X_ORIGIN}/i/api/2/guide.json?${GUIDE_COMMON_QUERY}&${extraParams}`;
+      const resp = await fetch(url, { headers, signal: AbortSignal.timeout(10000) });
+      if (!resp.ok) return null;
+      return await resp.text();
+    } catch {
+      return null;
+    }
+  }
+
+  async fetchExploreLive(cleanTab) {
+    const headers = this.buildHttpHeaders(`${X_ORIGIN}/explore`);
+    if (!headers) {
+      throw new Error('no_session_cookies');
+    }
+
+    let hero = null;
+    let sectionTitle = EXPLORE_TABS_META.find((t) => t.id === cleanTab)?.label || '探索';
+    let trends = [];
+    let posts = [];
+
+    const dedupeTrends = (list) => {
+      const seen = new Set();
+      const out = [];
+      let rankCounter = 1;
+      for (const item of list) {
+        if (!item || !item.title) continue;
+        const key = item.title.toLowerCase().trim();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({
+          ...item,
+          rank: item.rank > 0 ? item.rank : rankCounter++,
+        });
+      }
+      return out;
+    };
+
+    if (cleanTab === 'for_you') {
+      const [guideRaw, sidebarRes] = await Promise.all([
+        this.fetchGuideTabRaw('tab_category=events_tab'),
+        this.callGraphqlDirect('exploreSidebarQuery', {}, { referer: `${X_ORIGIN}/explore`, timeoutMs: 8000 }).catch(() => null),
+      ]);
+      if (sidebarRes && sidebarRes.body) {
+        const sb = parseExploreSidebarGraphQL(sidebarRes.body);
+        if (sb.hero && !hero) hero = sb.hero;
+        if (sb.trends.length > 0) trends.push(...sb.trends);
+      }
+      if (guideRaw) {
+        const gd = parseGuideExploreJson(guideRaw);
+        if (gd.sectionTitle) sectionTitle = gd.sectionTitle;
+        if (gd.hero && !hero) hero = gd.hero;
+        if (gd.trends.length > 0) trends.push(...gd.trends);
+      }
+      trends = dedupeTrends(trends).slice(0, 25);
+      // Fetch a live preview of top trending posts from the #1 trend so Explore has both Trends + Live Posts
+      if (trends.length > 0) {
+        const topQ = trends[0].query || trends[0].title;
+        const preview = await this.fetchSearch(topQ, { mode: 'top' }).catch(() => null);
+        if (preview && Array.isArray(preview.posts) && preview.posts.length > 0) {
+          posts = preview.posts.slice(0, 12);
+        }
+      }
+    } else if (cleanTab === 'trending') {
+      const guideRaw = await this.fetchGuideTabRaw('tab_category=objective_trends');
+      if (guideRaw) {
+        const gd = parseGuideExploreJson(guideRaw);
+        if (gd.sectionTitle) sectionTitle = gd.sectionTitle;
+        if (gd.hero) hero = gd.hero;
+        trends = dedupeTrends(gd.trends).slice(0, 30);
+      }
+    } else {
+      // news / sports / entertainment: try official X unified_events_tab first, then enrich with category trends + live SearchTimeline posts
+      const catMap = {
+        news: {
+          scId: '1',
+          kw: /news|新闻|政治|财经|科技|经济|国际|世界|business|tech|politic|world|ai/i,
+          searchQuery: '(breaking news OR 新闻 OR 科技) min_faves:300',
+        },
+        sports: {
+          scId: '2',
+          kw: /sport|体育|nba|nfl|ufc|mlb|nhl|soccer|football|tennis|golf|f1|篮球|足球|网球|拳击/i,
+          searchQuery: '(NBA OR UFC OR NFL OR football OR 体育) min_faves:300',
+        },
+        entertainment: {
+          scId: '3',
+          kw: /entertain|music|movie|film|tv|game|gaming|anime|kpop|celebrity|娱乐|音乐|电影|游戏|动漫|综艺/i,
+          searchQuery: '(movie OR music OR gaming OR anime OR 电影 OR 游戏) min_faves:300',
+        },
+      };
+      const spec = catMap[cleanTab] || catMap.news;
+      const [catRaw, eventsRaw, searchRes] = await Promise.all([
+        this.fetchGuideTabRaw(`tab_category=unified_events_tab&sc_category_id=${spec.scId}`),
+        this.fetchGuideTabRaw('tab_category=events_tab'),
+        this.fetchSearch(spec.searchQuery, { mode: 'top' }).catch(() => null),
+      ]);
+      if (catRaw) {
+        const gd = parseGuideExploreJson(catRaw);
+        if (gd.hero) hero = gd.hero;
+        if (gd.trends.length > 0) trends.push(...gd.trends);
+      }
+      if (trends.length < 5 && eventsRaw) {
+        const ev = parseGuideExploreJson(eventsRaw);
+        const matched = ev.trends.filter((t) => spec.kw.test(`${t.category} ${t.title} ${t.meta}`));
+        trends.push(...matched);
+      }
+      trends = dedupeTrends(trends).slice(0, 20);
+      if (searchRes && Array.isArray(searchRes.posts) && searchRes.posts.length > 0) {
+        posts = searchRes.posts.slice(0, 20);
+      }
+    }
+
+    const payload = {
+      tab: cleanTab,
+      sectionTitle,
+      tabs: EXPLORE_TABS_META,
+      hero,
+      trends,
+      posts,
+      updatedAt: Date.now(),
+    };
+    if (trends.length > 0 || posts.length > 0) {
+      this.store.saveExploreCache(cleanTab, payload);
+    }
+    return { ...payload, fromCache: false };
   }
 
   // ── Notifications (pure HTTP v2 fast path + automatic Q Push with qwitter:// deep links) ──
@@ -1925,37 +2432,196 @@ export class XBridgeEngine {
     };
   }
 
-  async fetchDmMessages(convId, { refresh = false } = {}) {
-    const cleanId = String(convId || '').trim();
-    if (!cleanId) throw new Error('invalid_conv_id');
-    const cached = this.store.getDmMessages(cleanId, 150);
-    if (!refresh && cached.length > 0) {
-      return { conversationId: cleanId, messages: cached, fromCache: true };
-    }
-
+  async fetchDmConversationPage(cleanId, maxId = '') {
     const ownHandle = this.store.getSessionMeta().handle || '';
     const ownUserId = this.getOwnUserIdFromCookies();
     const headers = this.buildHttpHeaders(`${X_ORIGIN}/messages/${encodeURIComponent(cleanId)}`);
-    if (headers) {
-      try {
-        const url = `${X_ORIGIN}/i/api/1.1/dm/conversation/${encodeURIComponent(cleanId)}.json?context=FETCH_DM_CONVERSATION&${DM_COMMON_QUERY}`;
-        const resp = await fetch(url, { headers, signal: AbortSignal.timeout(12000) });
-        if (resp.ok) {
-          const bodyText = await resp.text();
-          const res = this.norm.DirectMessageNormalizer.parseDmRestPayload(bodyText, ownUserId, ownHandle);
-          if (res && res.messagesByConversation) {
-            for (const [cid, msgs] of res.messagesByConversation.entries()) {
-              this.store.upsertDmMessages(cid, msgs);
-            }
-          }
-          const updated = this.store.getDmMessages(cleanId, 150);
-          if (updated.length > 0) {
-            return { conversationId: cleanId, messages: updated, fromCache: false };
-          }
+    if (!headers) return null;
+
+    const maxParam = maxId ? `&max_id=${encodeURIComponent(maxId)}` : '';
+    const url = `${X_ORIGIN}/i/api/1.1/dm/conversation/${encodeURIComponent(cleanId)}.json?context=FETCH_DM_CONVERSATION&${DM_COMMON_QUERY}${maxParam}`;
+    const resp = await fetch(url, { headers, signal: AbortSignal.timeout(12000) });
+    if (!resp.ok) {
+      return { ok: false, status: resp.status, added: 0, meta: null };
+    }
+    const bodyText = await resp.text();
+    const beforeCount = this.store.getDmMessageCount(cleanId);
+    const res = this.norm.DirectMessageNormalizer.parseDmRestPayload(bodyText, ownUserId, ownHandle);
+    let parsedForConv = 0;
+    if (res && res.messagesByConversation) {
+      for (const [cid, msgs] of res.messagesByConversation.entries()) {
+        this.store.upsertDmMessages(cid, msgs);
+        if (cid === cleanId) parsedForConv = msgs.length;
+      }
+    }
+    const afterCount = this.store.getDmMessageCount(cleanId);
+    const meta = extractDmConversationTimelineMeta(bodyText);
+    const prevSync = this.store.getDmSyncState(cleanId);
+
+    // Track the strictly smallest min_entry_id ever observed across all pages
+    let nextMin = prevSync.minEntryId;
+    if (meta && meta.minEntryId) {
+      if (!nextMin || compareNumericId(meta.minEntryId, nextMin) < 0) {
+        nextMin = meta.minEntryId;
+      }
+    }
+    let nextMax = prevSync.maxEntryId;
+    if (meta && meta.maxEntryId) {
+      if (!nextMax || compareNumericId(meta.maxEntryId, nextMax) > 0) {
+        nextMax = meta.maxEntryId;
+      }
+    }
+    const reachedEnd = Boolean(
+      (meta && meta.status === 'AT_END') ||
+      (maxId && (!meta || meta.entriesCount === 0)) ||
+      afterCount >= DM_MSGS_PER_CONV_MAX
+    );
+    const nextSync = this.store.setDmSyncState(cleanId, {
+      minEntryId: nextMin,
+      maxEntryId: nextMax,
+      fullySynced: prevSync.fullySynced || reachedEnd,
+      pagesFetched: prevSync.pagesFetched + 1,
+    });
+    return {
+      ok: true,
+      status: resp.status,
+      added: Math.max(0, afterCount - beforeCount),
+      parsedCount: parsedForConv,
+      meta,
+      sync: nextSync,
+    };
+  }
+
+  startDmBackfill(convId) {
+    const cleanId = String(convId || '').replace(/^c:/i, '').trim();
+    if (!cleanId || this.dmBackfillInFlight.has(cleanId)) return;
+    const initialSync = this.store.getDmSyncState(cleanId);
+    if (initialSync.fullySynced || !initialSync.minEntryId) return;
+    if (this.store.getDmMessageCount(cleanId) >= DM_MSGS_PER_CONV_MAX) return;
+
+    this.dmBackfillInFlight.add(cleanId);
+    (async () => {
+      let stagnantPages = 0;
+      const maxPages = 80;
+      for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+        if (!this.store.getSessionMeta().signedIn) break;
+        const sync = this.store.getDmSyncState(cleanId);
+        if (sync.fullySynced || !sync.minEntryId) break;
+        if (this.store.getDmMessageCount(cleanId) >= DM_MSGS_PER_CONV_MAX) {
+          this.store.setDmSyncState(cleanId, { fullySynced: true });
+          break;
         }
-      } catch {}
+        const prevMin = sync.minEntryId;
+        const cursor = decrementNumericId(prevMin);
+        if (!cursor) {
+          this.store.setDmSyncState(cleanId, { fullySynced: true });
+          break;
+        }
+        await sleep(pageIdx === 0 ? 150 : 450);
+        const pageRes = await this.fetchDmConversationPage(cleanId, cursor).catch(() => null);
+        if (!pageRes || !pageRes.ok) {
+          if (pageRes && (pageRes.status === 429 || pageRes.status >= 500)) {
+            await sleep(2000);
+          }
+          break;
+        }
+        if (pageRes.sync?.fullySynced) break;
+        const movedLower = pageRes.sync?.minEntryId && compareNumericId(pageRes.sync.minEntryId, prevMin) < 0;
+        if (pageRes.added === 0 && !movedLower) {
+          stagnantPages++;
+          if (stagnantPages >= 2) {
+            this.store.setDmSyncState(cleanId, { fullySynced: true });
+            break;
+          }
+        } else {
+          stagnantPages = 0;
+        }
+      }
+    })()
+      .catch(() => {})
+      .finally(() => {
+        this.dmBackfillInFlight.delete(cleanId);
+      });
+  }
+
+  buildDmMessagesPayload(cleanId, messages, fromCache) {
+    const totalCached = this.store.getDmMessageCount(cleanId);
+    const sync = this.store.getDmSyncState(cleanId);
+    const oldestTs = messages.length > 0 ? (Number(messages[0].timestampMs) || 0) : 0;
+    const hasOlderInDb = oldestTs > 0 ? this.store.hasDmMessagesBefore(cleanId, oldestTs) : false;
+    const backfillInProgress = this.dmBackfillInFlight.has(cleanId);
+    const hasOlder = hasOlderInDb || (!sync.fullySynced && totalCached < DM_MSGS_PER_CONV_MAX);
+    return {
+      conversationId: cleanId,
+      messages,
+      totalCached,
+      hasOlder,
+      backfillInProgress,
+      fullySynced: sync.fullySynced,
+      pagesFetched: sync.pagesFetched,
+      fromCache,
+    };
+  }
+
+  async fetchDmMessages(convId, { refresh = false, limit = 120, beforeTs = 0, autoBackfill = true } = {}) {
+    const cleanId = String(convId || '').replace(/^c:/i, '').trim();
+    if (!cleanId) throw new Error('invalid_conv_id');
+    const cleanLimit = Math.max(1, Math.min(400, Number(limit) || 120));
+    const cleanBefore = Math.max(0, Number(beforeTs) || 0);
+
+    // 1. Paginating older messages before a timestamp
+    if (cleanBefore > 0) {
+      let older = this.store.getDmMessages(cleanId, cleanLimit, cleanBefore);
+      const sync = this.store.getDmSyncState(cleanId);
+      if (older.length < Math.min(15, cleanLimit) && !sync.fullySynced && sync.minEntryId) {
+        const cursor = decrementNumericId(sync.minEntryId);
+        if (cursor) {
+          await this.fetchDmConversationPage(cleanId, cursor).catch(() => {});
+          older = this.store.getDmMessages(cleanId, cleanLimit, cleanBefore);
+        }
+      }
+      if (autoBackfill && !this.store.getDmSyncState(cleanId).fullySynced) {
+        this.startDmBackfill(cleanId);
+      }
+      return this.buildDmMessagesPayload(cleanId, older, true);
     }
 
+    // 2. Opening or polling latest messages
+    const cached = this.store.getDmMessages(cleanId, cleanLimit, 0);
+    const sync = this.store.getDmSyncState(cleanId);
+    if (!refresh && cached.length > 0) {
+      if (autoBackfill && !sync.fullySynced) {
+        if (sync.minEntryId) {
+          this.startDmBackfill(cleanId);
+        } else {
+          // Kick off one live page fetch in background to capture min_entry_id & launch full backfill!
+          this.fetchDmConversationPage(cleanId, '')
+            .then((r) => {
+              if (r && r.ok && !this.store.getDmSyncState(cleanId).fullySynced) {
+                this.startDmBackfill(cleanId);
+              }
+            })
+            .catch(() => {});
+        }
+      }
+      return this.buildDmMessagesPayload(cleanId, cached, true);
+    }
+
+    // 3. Live pure HTTP fetch for newest messages (~300ms), then immediately start background full-history backfill!
+    const pageRes = await this.fetchDmConversationPage(cleanId, '').catch(() => null);
+    if (pageRes && pageRes.ok) {
+      if (autoBackfill && !this.store.getDmSyncState(cleanId).fullySynced) {
+        this.startDmBackfill(cleanId);
+      }
+      const updated = this.store.getDmMessages(cleanId, cleanLimit, 0);
+      if (updated.length > 0 || pageRes.sync?.fullySynced) {
+        return this.buildDmMessagesPayload(cleanId, updated, false);
+      }
+    }
+
+    // 4. Fallback: Firefox SPA capture
+    const ownHandle = this.store.getSessionMeta().handle || '';
+    const ownUserId = this.getOwnUserIdFromCookies();
     return this.withLock(`dmMessages:${cleanId}`, async () => {
       const page = await this.ensureSignedInSession();
       const waiter = this.waitForApi(
@@ -1973,17 +2639,24 @@ export class XBridgeEngine {
             this.store.upsertDmMessages(cid, msgs);
           }
         }
+        const meta = extractDmConversationTimelineMeta(ev.body);
+        if (meta && meta.minEntryId) {
+          this.store.setDmSyncState(cleanId, {
+            minEntryId: meta.minEntryId,
+            maxEntryId: meta.maxEntryId,
+            fullySynced: meta.status === 'AT_END',
+          });
+        }
       }
-      return {
-        conversationId: cleanId,
-        messages: this.store.getDmMessages(cleanId, 150),
-        fromCache: false,
-      };
+      if (autoBackfill && !this.store.getDmSyncState(cleanId).fullySynced) {
+        this.startDmBackfill(cleanId);
+      }
+      return this.buildDmMessagesPayload(cleanId, this.store.getDmMessages(cleanId, cleanLimit, 0), false);
     });
   }
 
-  async sendDmMessage({ conversationId, text, replyToMessageId = '' } = {}) {
-    const cleanConv = String(conversationId || '').replace(/^c:/i, '').trim();
+  async sendDmMessage({ conversationId, convId, text, replyToMessageId = '' } = {}) {
+    const cleanConv = String(conversationId || convId || '').replace(/^c:/i, '').trim();
     const cleanText = String(text || '').trim();
     if (!cleanConv || !cleanText) throw new Error('missing_dm_params');
     const headers = this.buildHttpHeaders(`${X_ORIGIN}/messages/${encodeURIComponent(cleanConv)}`);
@@ -2025,11 +2698,16 @@ export class XBridgeEngine {
         }
       }
     }
-    return { ok: true, message: sentMessage };
+    return {
+      ok: true,
+      message: sentMessage,
+      messageId: sentMessage ? String(sentMessage.id || '') : '',
+      conversationId: cleanConv,
+    };
   }
 
-  async sendDmReaction({ conversationId, messageId, emoji, remove = false } = {}) {
-    const cleanConv = String(conversationId || '').replace(/^c:/i, '').trim();
+  async sendDmReaction({ conversationId, convId, messageId, emoji, remove = false } = {}) {
+    const cleanConv = String(conversationId || convId || '').replace(/^c:/i, '').trim();
     const cleanMsgId = String(messageId || '').replace(/[^0-9]/g, '');
     const cleanEmoji = String(emoji || '').trim();
     if (!cleanConv || !cleanMsgId || !cleanEmoji) throw new Error('missing_reaction_params');
@@ -2157,7 +2835,12 @@ export class XBridgeEngine {
     this.lastFeedPollAt = Date.now();
     this.feedPollTick++;
     const tab = this.feedPollTick % 3 === 0 ? 1 : 0;
-    await this.fetchHomeLive(tab, false, 60, 0).catch(() => {});
+    const homeRes = await this.fetchHomeLive(tab, false, 60, 0).catch(() => null);
+    // If client enabled translation, pre-warm newest feed posts into SQLite translation cache!
+    const prefLang = String(this.store.getKv('preferred_translate_lang', '') || '').trim();
+    if (prefLang && homeRes && Array.isArray(homeRes.posts) && homeRes.posts.length > 0) {
+      this.enrichPostsWithTranslation(homeRes.posts.slice(0, 20), prefLang, true);
+    }
     // Also incrementally pre-cache own profile tabs (4 tabs × 400 posts) without blocking!
     await this.warmOwnProfileStep().catch(() => {});
   }
@@ -2202,7 +2885,7 @@ export class XBridgeEngine {
     return {
       ok: true,
       service: 'qwitter-bridge',
-      version: '1.2.1',
+      version: '1.3.0',
       domain: String(process.env.BRIDGE_DOMAIN || '').trim(),
       httpsConfigured: Boolean(String(process.env.BRIDGE_DOMAIN || '').trim()),
       uptimeSec: Math.floor((Date.now() - this.startedAt) / 1000),
@@ -2229,6 +2912,8 @@ export class XBridgeEngine {
         dmConversationsCount: this.store.getDmConversations(200).length,
         threadsCount: this.store.getThreadsCount(),
         profilesCount: this.store.getProfilesCount(),
+        translationsCount: this.store.getTranslationsCount(),
+        dmBackfillsActive: this.dmBackfillInFlight.size,
         ownProfileTabCounts: ownHandle ? [
           this.store.getProfileTabCount(ownHandle, 0),
           this.store.getProfileTabCount(ownHandle, 1),

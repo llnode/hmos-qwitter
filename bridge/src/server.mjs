@@ -91,7 +91,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true,
         service: 'qwitter-bridge',
-        version: '1.2.1',
+        version: '1.3.0',
         domain: String(process.env.BRIDGE_DOMAIN || '').trim(),
         httpsConfigured: Boolean(String(process.env.BRIDGE_DOMAIN || '').trim()),
       });
@@ -173,14 +173,16 @@ const server = http.createServer(async (req, res) => {
       const offset = Number(urlObj.searchParams.get('offset') || 0);
       const refresh = urlObj.searchParams.get('refresh') === '1';
       const loadMore = urlObj.searchParams.get('loadMore') === '1';
-      const data = await engine.fetchHome(tab, { refresh, loadMore, limit, offset });
+      const translateLang = urlObj.searchParams.get('translateLang') || '';
+      const data = await engine.fetchHome(tab, { refresh, loadMore, limit, offset, translateLang });
       return sendJson(res, 200, { ok: true, ...data });
     }
 
     const tweetMatch = path.match(/^\/api\/v1\/tweet\/([0-9]+)$/);
     if (method === 'GET' && tweetMatch) {
       const refresh = urlObj.searchParams.get('refresh') === '1';
-      const data = await engine.fetchTweetDetail(tweetMatch[1], { refresh });
+      const translateLang = urlObj.searchParams.get('translateLang') || '';
+      const data = await engine.fetchTweetDetail(tweetMatch[1], { refresh, translateLang });
       return sendJson(res, 200, { ok: true, ...data });
     }
 
@@ -192,7 +194,8 @@ const server = http.createServer(async (req, res) => {
       const limit = Number(urlObj.searchParams.get('limit') || 60);
       const refresh = urlObj.searchParams.get('refresh') === '1';
       const loadMore = urlObj.searchParams.get('loadMore') === '1';
-      const data = await engine.fetchProfile(handle, { tab, offset, limit, refresh, loadMore });
+      const translateLang = urlObj.searchParams.get('translateLang') || '';
+      const data = await engine.fetchProfile(handle, { tab, offset, limit, refresh, loadMore, translateLang });
       return sendJson(res, 200, { ok: true, ...data });
     }
 
@@ -201,8 +204,36 @@ const server = http.createServer(async (req, res) => {
       const mode = urlObj.searchParams.get('mode') || 'top';
       const loadMore = urlObj.searchParams.get('loadMore') === '1';
       const cursor = urlObj.searchParams.get('cursor') || '';
-      const data = await engine.fetchSearch(q, { mode, loadMore, cursor });
+      const translateLang = urlObj.searchParams.get('translateLang') || '';
+      const data = await engine.fetchSearch(q, { mode, loadMore, cursor, translateLang });
       return sendJson(res, 200, { ok: true, ...data });
+    }
+
+    // Official X Explore / Default Search Discovery API
+    if (method === 'GET' && path === '/api/v1/explore') {
+      const tab = urlObj.searchParams.get('tab') || 'for_you';
+      const refresh = urlObj.searchParams.get('refresh') === '1';
+      const translateLang = urlObj.searchParams.get('translateLang') || '';
+      const data = await engine.fetchExplore({ tab, refresh, translateLang });
+      return sendJson(res, 200, { ok: true, ...data });
+    }
+
+    // Cloud Browser Translation API (batch + single tweet)
+    if (method === 'POST' && path === '/api/v1/translate') {
+      const body = await readJsonBody(req);
+      const data = await engine.translatePosts({
+        items: Array.isArray(body.items) ? body.items : [],
+        targetLang: body.targetLang || body.lang || '',
+      });
+      return sendJson(res, 200, data);
+    }
+
+    const transMatch = path.match(/^\/api\/v1\/translate\/([0-9]+)$/);
+    if (method === 'GET' && transMatch) {
+      const lang = urlObj.searchParams.get('lang') || urlObj.searchParams.get('targetLang') || '';
+      const fallbackText = urlObj.searchParams.get('text') || '';
+      const data = await engine.translateTweetById(transMatch[1], lang, fallbackText);
+      return sendJson(res, 200, data);
     }
 
     if (method === 'GET' && path === '/api/v1/notifications') {
@@ -222,7 +253,10 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && dmMsgMatch) {
       const convId = decodeURIComponent(dmMsgMatch[1]);
       const refresh = urlObj.searchParams.get('refresh') === '1';
-      const data = await engine.fetchDmMessages(convId, { refresh });
+      const limit = Number(urlObj.searchParams.get('limit') || 120);
+      const beforeTs = Number(urlObj.searchParams.get('beforeTs') || 0);
+      const autoBackfill = urlObj.searchParams.get('backfill') !== '0';
+      const data = await engine.fetchDmMessages(convId, { refresh, limit, beforeTs, autoBackfill });
       return sendJson(res, 200, { ok: true, ...data });
     }
 
@@ -295,7 +329,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, BIND_HOST, () => {
-  console.log(`[qwitter-bridge] v1.2.1 listening on http://${BIND_HOST}:${PORT}`);
+  console.log(`[qwitter-bridge] v1.3.0 listening on http://${BIND_HOST}:${PORT}`);
 });
 
 async function gracefulShutdown() {
