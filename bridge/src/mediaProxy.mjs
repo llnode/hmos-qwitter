@@ -76,7 +76,7 @@ export function rewriteHlsPlaylistForProxy(rawText, baseUrl, queryToken = '') {
   return out.join('\n');
 }
 
-export async function handleMediaProxy(req, res, rawUrl, queryToken = '', redirectDepth = 0) {
+export async function handleMediaProxy(req, res, rawUrl, queryToken = '', redirectDepth = 0, extraCookieHeader = '') {
   const safeUrl = validateProxyMediaUrl(rawUrl);
   if (!safeUrl || redirectDepth > 3) {
     res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -90,6 +90,9 @@ export async function handleMediaProxy(req, res, rawUrl, queryToken = '', redire
     // Prevent transparent gzip decompression from making upstream Content-Length mismatch the decoded body!
     'Accept-Encoding': 'identity',
   };
+  if (extraCookieHeader && /^https:\/\/ton\.twimg\.com\//i.test(safeUrl)) {
+    upstreamHeaders.Cookie = extraCookieHeader;
+  }
   if (req.headers.range) {
     upstreamHeaders.Range = req.headers.range;
   }
@@ -111,7 +114,7 @@ export async function handleMediaProxy(req, res, rawUrl, queryToken = '', redire
         res.end(JSON.stringify({ error: 'disallowed_redirect' }));
         return;
       }
-      return handleMediaProxy(req, res, safeLoc, queryToken, redirectDepth + 1);
+      return handleMediaProxy(req, res, safeLoc, queryToken, redirectDepth + 1, extraCookieHeader);
     }
 
     const upstreamContentType = upstream.headers.get('content-type') || '';

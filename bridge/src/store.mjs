@@ -2,6 +2,11 @@ import { mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import {
+  isBogusDmTitle,
+  isPlaceholderDmMessageText,
+  pickBestAvatar,
+} from './dmSanitizer.mjs';
 
 const DEFAULT_COMPRESS_MIN_BYTES = 160;
 
@@ -592,7 +597,7 @@ export class BridgeStore {
 
   upsertDmConversations(convs, markAllPushed = false) {
     const newlyUpdated = [];
-    const sel = this.db.prepare('SELECT sort_ts, last_snippet, pushed_ts FROM dm_conversations WHERE conv_id = ?');
+    const sel = this.db.prepare('SELECT sort_ts, last_snippet, pushed_ts, payload FROM dm_conversations WHERE conv_id = ?');
     const ins = this.db.prepare(`
       INSERT INTO dm_conversations (conv_id, sort_ts, last_snippet, pushed_ts, payload)
       VALUES (?, ?, ?, ?, ?)
@@ -604,13 +609,28 @@ export class BridgeStore {
     `);
     this.db.exec('BEGIN');
     try {
-      for (const c of convs) {
-        if (!c || !c.id) continue;
-        const prev = sel.get(String(c.id));
+      for (const rawC of convs) {
+        if (!rawC || !rawC.id) continue;
+        const cid = String(rawC.id);
+        const prev = sel.get(cid);
+        const prevObj = prev ? this.decode(prev.payload) : null;
+        const c = { ...rawC };
+        if (prevObj) {
+          c.avatar = pickBestAvatar(c.avatar, prevObj.avatar);
+          if (!c.handle && prevObj.handle) c.handle = prevObj.handle;
+          if (isBogusDmTitle(c.title) && !isBogusDmTitle(prevObj.title)) {
+            c.title = prevObj.title;
+          }
+          if (!c.isGroup && prevObj.isGroup) c.isGroup = true;
+          if (!c.snippet && prevObj.snippet) c.snippet = prevObj.snippet;
+          if (!c.time && prevObj.time) c.time = prevObj.time;
+        } else {
+          c.avatar = pickBestAvatar(c.avatar);
+        }
         const sortTs = Number(c.sortTimestampMs) || 0;
         const snippet = String(c.snippet || '');
         const pushedTs = markAllPushed ? sortTs : (prev ? Number(prev.pushed_ts) : 0);
-        ins.run(String(c.id), sortTs, snippet, pushedTs, this.encode(c));
+        ins.run(cid, sortTs, snippet, pushedTs, this.encode(c));
         if (!markAllPushed && c.unread && sortTs > pushedTs && (!prev || prev.last_snippet !== snippet || sortTs > Number(prev.sort_ts))) {
           newlyUpdated.push(c);
         }
@@ -626,6 +646,117 @@ export class BridgeStore {
       throw err;
     }
     return newlyUpdated;
+  }
+
+  deleteDmConversation(convId) {
+    const cid = String(convId || '').trim();
+    if (!cid) return;
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare('DELETE FROM dm_conversations WHERE conv_id = ?').run(cid);
+      this.db.prepare('DELETE FROM dm_messages WHERE conv_id = ?').run(cid);
+      this.db.prepare('DELETE FROM dm_conv_sync WHERE conv_id = ?').run(cid);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  migrateDmConversationId(oldId, newId) {
+    const src = String(oldId || '').trim();
+    const dst = String(newId || '').trim();
+    if (!src || !dst || src === dst) return;
+    const rows = this.db.prepare('SELECT msg_id, timestamp_ms, payload FROM dm_messages WHERE conv_id = ?').all(src);
+    const insMsg = this.db.prepare(`
+      INSERT OR IGNORE INTO dm_messages (conv_id, msg_id, timestamp_ms, payload)
+      VALUES (?, ?, ?, ?)
+    `);
+    this.db.exec('BEGIN');
+    try {
+      for (const r of rows) {
+        const msg = this.decode(r.payload);
+        if (!msg) continue;
+        if (!msg.mediaUrl && !msg.sharedTweetPath && isPlaceholderDmMessageText(msg.text)) continue;
+        msg.conversationId = dst;
+        insMsg.run(dst, String(r.msg_id), Number(r.timestamp_ms) || 0, this.encode(msg));
+      }
+      this.db.prepare('DELETE FROM dm_conversations WHERE conv_id = ?').run(src);
+      this.db.prepare('DELETE FROM dm_messages WHERE conv_id = ?').run(src);
+      this.db.prepare('DELETE FROM dm_conv_sync WHERE conv_id = ?').run(src);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  cleanupBogusDmMessages() {
+    const rows = this.db.prepare("SELECT conv_id, msg_id, payload FROM dm_messages WHERE msg_id LIKE 'm:%'").all();
+    const toDelete = [];
+    for (const r of rows) {
+      const m = this.decode(r.payload);
+      if (!m || (!m.mediaUrl && !m.sharedTweetPath && isPlaceholderDmMessageText(m.text))) {
+        toDelete.push([r.conv_id, r.msg_id]);
+      }
+    }
+    if (toDelete.length === 0) return 0;
+    const del = this.db.prepare('DELETE FROM dm_messages WHERE conv_id = ? AND msg_id = ?');
+    this.db.exec('BEGIN');
+    try {
+      for (const [cid, mid] of toDelete) del.run(cid, mid);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return toDelete.length;
+  }
+
+  replaceXChatDomMessages(convId, messages) {
+    const cid = String(convId);
+    const delDom = this.db.prepare("DELETE FROM dm_messages WHERE conv_id = ? AND msg_id LIKE 'm:%'");
+    const ins = this.db.prepare(`
+      INSERT INTO dm_messages (conv_id, msg_id, timestamp_ms, payload)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(conv_id, msg_id) DO UPDATE SET
+        timestamp_ms = excluded.timestamp_ms,
+        payload = excluded.payload
+    `);
+    this.db.exec('BEGIN');
+    try {
+      delDom.run(cid);
+      for (const m of messages) {
+        if (!m || !m.id) continue;
+        ins.run(cid, String(m.id), Number(m.timestampMs) || 0, this.encode(m));
+      }
+      this.db.prepare(`
+        DELETE FROM dm_messages WHERE conv_id = ? AND msg_id NOT IN (
+          SELECT msg_id FROM dm_messages WHERE conv_id = ? ORDER BY timestamp_ms DESC LIMIT ?
+        )
+      `).run(cid, cid, DM_MSGS_PER_CONV_MAX);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  getDmRestMessageStats(convId) {
+    const cid = String(convId || '');
+    const rows = this.db.prepare(
+      "SELECT timestamp_ms, payload FROM dm_messages WHERE conv_id = ? AND msg_id NOT LIKE 'm:%' ORDER BY timestamp_ms DESC LIMIT 80"
+    ).all(cid);
+    let maxRestTs = 0;
+    const recentTexts = new Set();
+    for (const r of rows) {
+      const ts = Number(r.timestamp_ms) || 0;
+      if (ts > maxRestTs) maxRestTs = ts;
+      const obj = this.decode(r.payload);
+      const t = String(obj?.text || '').trim();
+      if (t) recentTexts.add(t);
+    }
+    return { maxRestTs, recentTexts, restCount: rows.length };
   }
 
   markDmPushed(convId, sortTs) {

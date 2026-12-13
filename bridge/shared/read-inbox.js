@@ -29,10 +29,26 @@
     root = scopes.map((scope) => ({ scope, score: score(scope) }))
       .reduce((best, candidate) => candidate.score > best.score ? candidate : best).scope;
   }
+  const AVATAR_URL_RE = /^https:\/\/(?:pbs\.twimg\.com\/(?:profile_images|default_profile_images|dm_group_avatar|dm_group_img)\/|abs\.twimg\.com\/sticky\/default_profile_images\/)/;
+  const DEFAULT_AVATAR_RE = /default_profile_images\//i;
+  const BG_AVATAR_RE = /url\(\s*['"]?(https:\/\/(?:pbs\.twimg\.com\/(?:profile_images|default_profile_images|dm_group_avatar|dm_group_img)\/|abs\.twimg\.com\/sticky\/default_profile_images\/)[^'"()\s]+)['"]?\s*\)/;
+  const upgradeAvatarUrl = (url) => (typeof url === 'string' && url.startsWith('https://pbs.twimg.com/')
+    ? url.replace('_normal.', '_bigger.') : (url || ''));
+  const isEmojiImg = (el) => {
+    if (!el || el.tagName !== 'IMG') return false;
+    const src = el.getAttribute('src') || el.currentSrc || '';
+    const alt = el.getAttribute('alt') || '';
+    if (!alt) return false;
+    return /emoji|twemoji|abs-0\.twimg\.com\/emoji|abs\.twimg\.com\/emoji/i.test(src);
+  };
+  const BLOCK_TAG_RE = /^(?:DIV|P|LI|SECTION|ARTICLE|HEADER|FOOTER|H[1-6]|TR|DT|DD|BLOCKQUOTE|PRE|UL|OL|ASIDE|MAIN)$/;
   const text = (node, max = 2000) => {
     if (!node) return '';
-    if (node.querySelector && node.querySelector('img[alt]')) {
+    if (node.querySelector && node.querySelector('img[src*="emoji" i], img[src*="twemoji" i]')) {
       let out = '';
+      const pushBreak = () => {
+        if (out && !out.endsWith('\n')) out += '\n';
+      };
       const walk = (el) => {
         if (out.length >= max) return;
         for (let c = el.firstChild; c; c = c.nextSibling) {
@@ -41,14 +57,17 @@
             out += c.nodeValue || '';
           } else if (c.nodeType === 1) {
             const tag = c.tagName;
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SVG' || c.hasAttribute('hidden') || c.getAttribute('aria-hidden') === 'true') {
+              continue;
+            }
             if (tag === 'IMG') {
-              const src = c.getAttribute('src') || '';
-              const alt = c.getAttribute('alt') || '';
-              if (alt && (/emoji|twemoji|abs-0\.twimg\.com\/emoji/i.test(src) || alt.length <= 4)) {
-                out += alt;
-              }
+              if (isEmojiImg(c)) out += c.getAttribute('alt') || '';
             } else if (tag === 'BR') {
               out += '\n';
+            } else if (BLOCK_TAG_RE.test(tag)) {
+              pushBreak();
+              walk(c);
+              pushBreak();
             } else {
               walk(c);
             }
@@ -56,13 +75,13 @@
         }
       };
       walk(node);
-      const clean = out.trim();
+      const clean = out.replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]+/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
       if (clean) return clean.slice(0, max);
     }
     return (node?.innerText ?? node?.textContent ?? '').trim().slice(0, max);
   };
   const page = { rows: [], messages: [], conversation: '', title: '', headerAvatar: '', locked: false, empty: false, opened: false,
-    hasOlderMessages: false, diag: '',
+    hasOlderMessages: false, scrollerInfo: null, diag: '',
     embeddedChat: !chatOrigin && chatPage && Array.from(document.querySelectorAll('iframe[src]')).some((frame) => {
       try { return new URL(frame.src).origin === 'https://chat.x.com'; } catch (_) { return false; }
     }) };
@@ -84,8 +103,6 @@
       return link.origin === location.origin ? pathname : '';
     } catch (_) { return ''; }
   };
-  const AVATAR_URL_RE = /^https:\/\/(?:pbs\.twimg\.com\/(?:profile_images|default_profile_images|dm_group_avatar)\/|abs\.twimg\.com\/sticky\/default_profile_images\/)/;
-  const BG_AVATAR_RE = /url\(\s*['"]?(https:\/\/(?:pbs\.twimg\.com\/(?:profile_images|default_profile_images|dm_group_avatar)\/|abs\.twimg\.com\/sticky\/default_profile_images\/)[^'"()\s]+)['"]?\s*\)/;
   const firstSrcsetUrl = (srcset) => {
     if (typeof srcset !== 'string' || !srcset) return '';
     const m = /https:\/\/[^\s,]+/.exec(srcset);
@@ -93,24 +110,36 @@
   };
   const avatarInScope = (scope) => {
     if (!scope) return '';
+    let fallbackDefault = '';
+    const consider = (candidate) => {
+      if (typeof candidate !== 'string' || !AVATAR_URL_RE.test(candidate)) return '';
+      if (!DEFAULT_AVATAR_RE.test(candidate)) return upgradeAvatarUrl(candidate);
+      if (!fallbackDefault) fallbackDefault = candidate;
+      return '';
+    };
     for (const image of scope.querySelectorAll('img')) {
       for (const candidate of [image.currentSrc, image.src, image.getAttribute('src'), image.getAttribute('data-src'), firstSrcsetUrl(image.getAttribute('srcset'))]) {
-        if (typeof candidate === 'string' && AVATAR_URL_RE.test(candidate)) {
-          return candidate;
-        }
+        const real = consider(candidate);
+        if (real) return real;
       }
     }
-    for (const styled of scope.querySelectorAll('[style*="profile_images"], [style*="background-image"], [data-testid*="avatar" i], [data-testid*="Avatar" i]')) {
+    for (const styled of scope.querySelectorAll('[style*="profile_images"], [style*="dm_group_"], [style*="background-image"], [data-testid*="avatar" i], [data-testid*="Avatar" i]')) {
       const inlineBg = styled.style?.backgroundImage || '';
       const m1 = BG_AVATAR_RE.exec(inlineBg);
-      if (m1) return m1[1];
+      if (m1) {
+        const real = consider(m1[1]);
+        if (real) return real;
+      }
       try {
         const compBg = styled.ownerDocument.defaultView?.getComputedStyle(styled)?.backgroundImage || '';
         const m2 = BG_AVATAR_RE.exec(compBg);
-        if (m2) return m2[1];
+        if (m2) {
+          const real = consider(m2[1]);
+          if (real) return real;
+        }
       } catch (_) {}
     }
-    return '';
+    return fallbackDefault;
   };
   const avatar = (node) => {
     const direct = avatarInScope(node);
@@ -274,6 +303,10 @@
       conversations = fallbackConvs;
     }
   }
+  const BOGUS_CHAT_TITLE_RE = /^(?:成员|成員|members?|participants?|请求|請求|requests?|搜索|搜尋|search|私信|messages?|加密私信|已加密|encrypted|正在加载.*|加载中.*|loading.*)$/i;
+  const REL_TIME_LINE_RE = /^(?:刚刚|剛剛|刚才|just\s*now|now|昨天|前天|yesterday|\d+\s*(?:秒|分钟|分鐘|小时|小時|天|日|周|週|星期|个月|個月|月|年)(?:前)?|\d+\s*[smhdwy]|(?:上午|下午|凌晨|中午)?\s*\d{1,2}[:：]\d{2}(?:\s*[ap]\.?m\.?)?|\d{4}[./-]\d{1,2}[./-]\d{1,2}|\d{1,2}[./-]\d{1,2}|\d{1,2}\s*月\s*\d{1,2}\s*[日号號]|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,\s*\d{4})?)$/i;
+  const SEPARATOR_LINE_RE = /^[·•・\-—|]+$/;
+  const HANDLE_LINE_RE = /^@([A-Za-z0-9_]{1,15})$/;
   const known = new Set();
   for (const node of conversations.slice(0, 100)) {
     const links = [node, ...node.querySelectorAll('a[href]')].map(href);
@@ -284,13 +317,41 @@
     if (!target && tidConvId && /\d/.test(tidConvId)) {
       target = '/i/chat/' + tidConvId;
     }
-    const lines = text(node, 1200).split(/\n+/).map((value) => value.trim()).filter(Boolean);
+    const rawLines = text(node, 1200).split(/\n+/).map((value) => value.trim()).filter((value) => value && !SEPARATOR_LINE_RE.test(value));
     const explicitName = node.querySelector('[data-testid="User-Name"], [data-testid="conversation-name"], ' +
       '[data-testid="conversationName"], [data-testid="conversationTitle"], [data-testid="dmConversationName"]');
-    const title = text(explicitName, 150) || lines[0] || (node.getAttribute('aria-label') || '').slice(0, 150);
+    let rowHandle = '';
+    let rowTime = clock(node);
+    const bodyLines = [];
+    let rawTitle = text(explicitName, 150).split(/\n+/)[0]?.trim() || '';
+    for (let li = 0; li < rawLines.length; li++) {
+      const line = rawLines[li];
+      const hm = HANDLE_LINE_RE.exec(line);
+      if (hm) {
+        if (!rowHandle) rowHandle = hm[1];
+        continue;
+      }
+      if (!rawTitle && !REL_TIME_LINE_RE.test(line)) {
+        rawTitle = line;
+        continue;
+      }
+      if (!rowTime && REL_TIME_LINE_RE.test(line)) {
+        rowTime = line;
+        continue;
+      }
+      if (line === rawTitle && bodyLines.length === 0) continue;
+      if (line === rowTime) continue;
+      if (!BOGUS_CHAT_TITLE_RE.test(line)) {
+        bodyLines.push(line);
+      }
+    }
+    if (!rawTitle) {
+      rawTitle = (node.getAttribute('aria-label') || '').split(/\n+/)[0]?.trim().slice(0, 150) || '';
+    }
+    const title = BOGUS_CHAT_TITLE_RE.test(rawTitle) ? '' : rawTitle.slice(0, 150);
     const picture = avatar(node);
-    if (!title) continue;
-    const key = 'c:' + (cleanId(target.split('/').pop()) || cleanId(tidConvId) || cleanId(node.getAttribute('data-conversation-id')) || hash(title + '\n' + picture));
+    if (!title && !target && !tidConvId) continue;
+    const key = 'c:' + (cleanId(target.split('/').pop()) || cleanId(tidConvId) || cleanId(node.getAttribute('data-conversation-id')) || hash((title || 'chat') + '\n' + picture));
     if (known.has(key)) continue;
     known.add(key);
     if (openKey && key === openKey) {
@@ -300,7 +361,7 @@
       return page;
     }
     if (node.getAttribute('aria-selected') === 'true' || node.getAttribute('data-selected') === 'true') page.conversation = key;
-    page.rows.push({ id: key, title, text: lines.slice(1).join('\n').slice(0, 600), time: clock(node),
+    page.rows.push({ id: key, title, handle: rowHandle, text: bodyLines.join('\n').slice(0, 600), time: rowTime,
       avatar: picture, path: target, unread: node.getAttribute('data-unread') === 'true', kind: 'chat' });
   }
   // If caller asked to click/open a specific conversation key and it wasn't found yet, return without
@@ -326,7 +387,15 @@
   if (scrollerEl && scrollerEl.clientHeight > 0) {
     const colRev = scrollerEl.ownerDocument.defaultView?.getComputedStyle(scrollerEl)?.flexDirection === 'column-reverse';
     const maxSpan = Math.max(0, scrollerEl.scrollHeight - scrollerEl.clientHeight);
-    page.hasOlderMessages = maxSpan > 32 && (colRev ? Math.abs(scrollerEl.scrollTop) < maxSpan - 24 : scrollerEl.scrollTop > 24);
+    const atTop = maxSpan <= 24 || (colRev ? Math.abs(scrollerEl.scrollTop) >= maxSpan - 24 : scrollerEl.scrollTop <= 24);
+    page.hasOlderMessages = maxSpan > 32 && !atTop;
+    page.scrollerInfo = {
+      scrollTop: Math.round(scrollerEl.scrollTop),
+      scrollHeight: Math.round(scrollerEl.scrollHeight),
+      clientHeight: Math.round(scrollerEl.clientHeight),
+      colRev,
+      atTop
+    };
   }
   const isMsgContainer = (el) => {
     const tid = el.getAttribute('data-testid') || '';
@@ -340,31 +409,58 @@
     '[role="log"] article, [role="log"] [role="article"], [data-testid="dm-message-list"] article, ' +
     '[data-testid="dm-message-list"] [role="article"], [data-testid="dm-message-list"] [role="listitem"]')
     .filter((el) => !isMsgContainer(el));
+  const PLACEHOLDER_MSG_RE = /^(?:正在加载私信|正在加载消息|正在加载|加载中|正在解密|解密中|loading(?:\s+messages)?|decrypting(?:\s+messages)?)[.。…]*$/i;
+  const STATUS_ONLY_MSG_RE = /^(?:已发送|已發送|已送达|已送達|已读|已讀|已查看|已阅|已閱|未读|未讀|发送中|發送中|发送失败|發送失敗|sent|seen|delivered|read|sending|failed)(?:\s*·?\s*(?:(?:上午|下午|凌晨|中午)?\s*\d{1,2}[:：]\d{2}(?:\s*[ap]\.?m\.?)?))?$/i;
+  const SYSTEM_BANNER_RE = /^(?:此对话已(?:开启)?端到端加密|消息已端到端加密|端到端加密|end-to-end encrypted|messages?\s+(?:in this chat\s+)?are\s+end-to-end\s+encrypted|encrypted messages?\s+are\s+protected|you can now chat|开始聊天|开始加密对话|成员|成員)$/i;
+  const DATE_ONLY_RE = /^(?:今天|昨天|前天|today|yesterday|星期[一二三四五六日天]|周[一二三四五六日天]|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day)?|\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*[日号號]|\d{1,2}\s*月\s*\d{1,2}\s*[日号號]|\d{4}[./-]\d{1,2}[./-]\d{1,2}|\d{1,2}[./-]\d{1,2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,\s*\d{4})?)$/i;
   // Structural virtualized-row fallback inside XChat's dm-message-list when explicit testids miss message rows!
   if (messageLog) {
     let rowHost = messageLog;
-    for (let depth = 0; depth < 3; depth++) {
-      const visChildren = Array.from(rowHost.children).filter((c) => visible(c));
+    for (let depth = 0; depth < 5; depth++) {
+      const visChildren = Array.from(rowHost.children).filter((c) => visible(c) && c.getBoundingClientRect().height > 0);
       if (visChildren.length === 1 && visChildren[0].children.length > 1) {
         rowHost = visChildren[0];
       } else {
         break;
       }
     }
-    const rowCandidates = Array.from(rowHost.children).filter((child) => {
+    const isRowValid = (child) => {
       if (!visible(child) || isMsgContainer(child)) return false;
       if (child.matches('header, footer, form, nav, [role="progressbar"]')) return false;
       const t = text(child, 200);
       const hasMedia = !!child.querySelector('img, video, a[href*="/status/"]');
       if (!t && !hasMedia) return false;
-      // Skip pure standalone date/divider banners with no bubble/media
-      if (!hasMedia && t.length <= 28 && /^(?:今天|昨天|前天|today|yesterday|\d{1,2}\s*月\s*\d{1,2}\s*[日号號]|\d{4}[./-]\d{1,2}[./-]\d{1,2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,\s*\d{4})?)$/i.test(t)) {
+      if (!hasMedia && (DATE_ONLY_RE.test(t) || PLACEHOLDER_MSG_RE.test(t) || STATUS_ONLY_MSG_RE.test(t) || SYSTEM_BANNER_RE.test(t))) {
         return false;
       }
       return true;
-    });
+    };
+    const rowCandidates = Array.from(rowHost.children).filter(isRowValid);
     if (rowCandidates.length > messages.length) {
       messages = rowCandidates;
+    }
+    // If XChat groups multiple bubbles inside day/sender sections, split via explicit message-text nodes
+    const textNodes = Array.from(messageLog.querySelectorAll('[data-testid="message-text"], [data-testid="messageText"], [data-message-text]'))
+      .filter((el) => visible(el) && !el.closest('[data-testid*="quote" i]'));
+    if (textNodes.length > messages.length) {
+      const bubbleRows = [];
+      const seenRows = new Set();
+      for (const tn of textNodes) {
+        let host = tn;
+        for (let p = tn.parentElement, step = 0; p && p !== messageLog && p !== rowHost && step < 4; p = p.parentElement, step++) {
+          if (isMsgContainer(p)) break;
+          const containedTexts = p.querySelectorAll('[data-testid="message-text"], [data-testid="messageText"], [data-message-text]');
+          if (containedTexts.length > 1) break;
+          host = p;
+        }
+        if (!seenRows.has(host) && isRowValid(host)) {
+          seenRows.add(host);
+          bubbleRows.push(host);
+        }
+      }
+      if (bubbleRows.length > messages.length) {
+        messages = bubbleRows;
+      }
     }
   }
   // Sort virtualized message rows by top-to-bottom visual coordinate so recycled DOM nodes never scramble order!
@@ -403,19 +499,33 @@
   }
   const clockLabel = /^(?:(?:上午|下午|凌晨|中午)\s*)?\d{1,2}[:：]\d{2}(?::\d{2})?(?:\s*[ap]\.?m\.?)?$/i;
   const clockSuffix = /(?:^|\s)(?:(?:上午|下午|凌晨|中午)\s*)?\d{1,2}[:：]\d{2}(?::\d{2})?(?:\s*[ap]\.?m\.?)?$/i;
-  const calendarLabel = /(?:\d{1,2}\s*月\s*\d{1,2}\s*[日号號]|^\d{1,4}[./-]\d{1,2}[./-]\d{1,4}\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}\b)/i;
+  const calendarLabel = /(?:^(?:今天|昨天|前天|today|yesterday)(?:\s|$)|\d{1,2}\s*月\s*\d{1,2}\s*[日号號]|^\d{1,4}[./-]\d{1,2}[./-]\d{1,4}\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}\b)/i;
   const senderSelector = '[data-testid="message-sender"], [data-sender-name]';
   const messageBox = messageLog || root.host || root;
   const messageBounds = messageBox.getBoundingClientRect();
   const rtl = messageBox.ownerDocument.defaultView?.getComputedStyle(messageBox).direction === 'rtl';
-  const fromSelf = (node) => {
+  const fromSelf = (node, bodyNode) => {
     const flag = node.getAttribute('data-outgoing') ?? node.getAttribute('data-is-sent');
     if (flag === 'true' || flag === 'false') return flag === 'true';
-    const rect = node.getBoundingClientRect();
-    if (!rect.width || !messageBounds.width) return undefined;
-    const difference = rect.left - messageBounds.left - (messageBounds.right - rect.right);
-    if (Math.abs(difference) < messageBounds.width * 0.05) return undefined;
-    return rtl ? difference < 0 : difference > 0;
+    if (!messageBounds.width) return undefined;
+    const measureTarget = (el) => {
+      if (!el) return undefined;
+      const r = el.getBoundingClientRect();
+      if (!r.width || r.width > messageBounds.width * 0.88) return undefined;
+      const diff = r.left - messageBounds.left - (messageBounds.right - r.right);
+      if (Math.abs(diff) < messageBounds.width * 0.05) return undefined;
+      return rtl ? diff < 0 : diff > 0;
+    };
+    const direct = measureTarget(node);
+    if (direct !== undefined) return direct;
+    const bodySide = measureTarget(bodyNode);
+    if (bodySide !== undefined) return bodySide;
+    for (const child of node.querySelectorAll('div, span, p')) {
+      if (child.getBoundingClientRect().height < 14) continue;
+      const side = measureTarget(child);
+      if (side !== undefined) return side;
+    }
+    return undefined;
   };
   const precedingLabels = (node) => {
     const result = { sender: '', date: '' };
@@ -447,17 +557,21 @@
   };
   const seen = new Set();
   const messageAvatar = (node, bodyNode) => {
+    let fallbackDefault = '';
     for (let parent = node, depth = 0; parent && parent !== messageLog && parent !== root && depth < 4;
       parent = parent.parentElement, depth++) {
       if (parent !== node && messages.some((other) => other !== node && parent.contains(other))) break;
       const images = Array.from(parent.querySelectorAll('img')).filter((image) => !bodyNode?.contains(image) &&
         !image.closest('[data-testid*="quote" i], [data-testid*="attachment" i]'));
-      const pictures = new Set(images.map((image) => image.currentSrc || image.src || image.getAttribute('src') || '')
-        .filter((src) => AVATAR_URL_RE.test(src)));
-      if (pictures.size === 1) return pictures.values().next().value;
-      if (pictures.size > 1) break;
+      const pictures = Array.from(new Set(images.map((image) => image.currentSrc || image.src || image.getAttribute('src') || '')
+        .filter((src) => AVATAR_URL_RE.test(src))));
+      const realPictures = pictures.filter((src) => !DEFAULT_AVATAR_RE.test(src));
+      if (realPictures.length === 1) return upgradeAvatarUrl(realPictures[0]);
+      if (realPictures.length > 1) break;
+      if (pictures.length === 1 && !fallbackDefault) fallbackDefault = pictures[0];
+      if (pictures.length > 1) break;
     }
-    return '';
+    return fallbackDefault;
   };
   let senderInGroup = '';
   let currentDate = '';
@@ -490,10 +604,33 @@
       referencedLabel('aria-describedby'), node.getAttribute('title')];
     const accessibleLabel = accessibleLabels.find((label) => label && clockSuffix.test(label.trim()))?.trim() || '';
     const accessibleClock = accessibleLabel.match(clockSuffix);
-    const clockText = oldTime || text(tailClock, 80) || accessibleClock?.[0].trim() || '';
-    const time = clockText && currentDate ? currentDate + ' ' + clockText : clockText;
+    let clockText = oldTime || text(tailClock, 80) || accessibleClock?.[0].trim() || '';
     let body = !bodyNode && clockText && original !== clockText && original.endsWith(clockText) ?
       original.slice(0, -clockText.length).trimEnd() : original;
+    if (!bodyNode && body) {
+      const bodyParts = body.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+      while (bodyParts.length > 0) {
+        const tail = bodyParts[bodyParts.length - 1];
+        if (STATUS_ONLY_MSG_RE.test(tail)) {
+          const tm = tail.match(clockSuffix);
+          if (!clockText && tm) clockText = tm[0].trim();
+          bodyParts.pop();
+        } else if (clockLabel.test(tail)) {
+          if (!clockText) clockText = tail;
+          bodyParts.pop();
+        } else {
+          break;
+        }
+      }
+      body = bodyParts.join('\n').trim();
+    }
+    const time = clockText && currentDate ? currentDate + ' ' + clockText : clockText;
+    if (!mediaImg && !sharedStatusHref && !hasVideo) {
+      if (!body || PLACEHOLDER_MSG_RE.test(body) || STATUS_ONLY_MSG_RE.test(body) ||
+          SYSTEM_BANNER_RE.test(body) || DATE_ONLY_RE.test(body)) {
+        continue;
+      }
+    }
     if (!body) {
       if (hasVideo) body = '[视频]';
       else if (mediaImg) body = '[图片]';
@@ -503,10 +640,11 @@
     const normalizedBody = body.replace(/\s+/g, ' ');
     const namedByLabel = prefix && prefix.length <= 150 && !prefix.includes('\n') &&
       !normalizedBody.includes(prefix) && !prefix.includes(normalizedBody) ? prefix : '';
-    const self = fromSelf(node);
+    const self = fromSelf(node, bodyNode);
     const outgoing = self ?? /^(?:我|你|you)$/i.test(namedByLabel);
     if (outgoing) senderInGroup = '';
-    const sender = senderNode?.getAttribute('data-sender-name') || oldSender || labels.sender || namedByLabel || senderInGroup;
+    const rawSender = senderNode?.getAttribute('data-sender-name') || oldSender || labels.sender || namedByLabel || senderInGroup;
+    const sender = BOGUS_CHAT_TITLE_RE.test(rawSender) ? '' : rawSender;
     if (!outgoing) senderInGroup = sender;
     const rawMid = cleanId(node.getAttribute('data-message-id') || node.getAttribute('data-id') || '');
     const baseId = rawMid && /^\d{1,24}$/.test(rawMid) ? rawMid :

@@ -124,6 +124,41 @@ export const DEFAULT_X_WEB_OPS = {
     method: 'POST',
     sampleVariables: { isEdit: false, ...X_RELAY_DEFAULT_PVS },
   },
+  GetUsersByIdsForXChat: {
+    op: 'GetUsersByIdsForXChat',
+    queryId: 'o1KTamQTcmgk9_UloGqojg',
+    method: 'GET',
+    sampleVariables: { ids: [], with_social_proof: false },
+  },
+  GetInitialXChatPageQuery: {
+    op: 'GetInitialXChatPageQuery',
+    queryId: '_jHcigOlikd12C1d1JBFdw',
+    method: 'GET',
+    sampleVariables: {
+      max_local_sequence_id: '0',
+      query_settings: {
+        conversation_event_limit: 200,
+        inbox_conversation_event_limit: 5,
+        inbox_conversation_limit: 100,
+        user_event_limit: 500,
+      },
+      message_pull_version: 0,
+    },
+  },
+  GetInboxPageRequestQuery: {
+    op: 'GetInboxPageRequestQuery',
+    queryId: '51X8VHbcAYaFekAZEoIjew',
+    method: 'GET',
+    sampleVariables: {
+      continue_cursor: { cursor_id: '100', graph_snapshot_id: '' },
+      query_settings: {
+        conversation_event_limit: 200,
+        inbox_conversation_event_limit: 5,
+        inbox_conversation_limit: 100,
+        user_event_limit: 500,
+      },
+    },
+  },
 };
 
 export function classifyApiUrl(rawUrl) {
@@ -159,6 +194,9 @@ export function classifyApiUrl(rawUrl) {
       if (/^DeleteBookmark|^BookmarkDelete/i.test(op)) return 'DeleteBookmark';
       if (/^DeleteTweet|^deleteTweetMutation/i.test(op)) return 'DeleteTweet';
       if (/^CreateTweet/i.test(op)) return 'CreateTweet';
+      if (/^GetUsersByIdsForXChat/i.test(op)) return 'GetUsersByIdsForXChat';
+      if (/^GetInitialXChatPageQuery/i.test(op)) return 'GetInitialXChatPageQuery';
+      if (/^GetInboxPageRequestQuery/i.test(op)) return 'GetInboxPageRequestQuery';
       return op;
     }
     const notif = p.match(/\/(?:i\/api\/)?2\/notifications\/(all|verified|mentions)\.json/i);

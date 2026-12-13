@@ -32,6 +32,23 @@ import {
   profileTabOpName,
 } from './xWebOps.mjs';
 import { classifyCloudLoginDom } from './cloudLoginState.mjs';
+import {
+  cleanDmMessageText,
+  extractPeerUserId,
+  formatDmTimestampLabel,
+  isBogusDmTitle,
+  isDefaultAvatarUrl,
+  isPlaceholderDmMessageText,
+  isRealAvatarUrl,
+  isRelativeTimeLabel,
+  mergeXChatChronologicalSlices,
+  normalizeXChatConvMeta,
+  normalizeXChatMessageTime,
+  parseRelativeDmTimeToMs,
+  parseXChatInboxCatalogResponse,
+  pickBestAvatar,
+  splitGarbledXChatTitle,
+} from './dmSanitizer.mjs';
 
 const X_ORIGIN = 'https://x.com';
 const X_PUBLIC_BEARER =
@@ -492,6 +509,12 @@ export class XBridgeEngine {
     this.xchatUsersById = new Map();
     this.xchatUsersByName = new Map();
     this.lastXChatInboxSyncAt = 0;
+    this.xchatCatalogFetchedAt = 0;
+    this.xchatInboxSyncInFlight = false;
+    this.xchatPrewarmInFlight = false;
+    this.priorityXChatConvId = '';
+    this.xchatBackfillPromises = new Map();
+    this.xchatLastMsgSyncAt = new Map();
   }
 
   wipeFirefoxProfile() {
@@ -3196,9 +3219,7 @@ export class XBridgeEngine {
 
   // ── Direct Messages + XChat E2EE Cloud Unlock (PIN -> Persistent Firefox IndexedDB -> API) ──
   normalizeXChatConvId(rawId, rawPath = '') {
-    const pathMatch = /\/(?:messages|i\/chat)\/(?:(?:c|group|dm)\/)?([^/?#]+)/i.exec(String(rawPath || ''));
-    if (pathMatch && pathMatch[1]) return pathMatch[1];
-    return String(rawId || '').replace(/^c:/i, '').trim();
+    return normalizeXChatConvMeta(rawId, rawPath).id;
   }
 
   enrichXChatUser(nameOrHandle) {
@@ -3207,55 +3228,324 @@ export class XBridgeEngine {
     return this.xchatUsersByName.get(key) || this.xchatUsersByName.get(key.replace(/^@/, '')) || null;
   }
 
+  cacheXChatUsers(users) {
+    if (!Array.isArray(users) || users.length === 0) return;
+    for (const u of users) {
+      if (!u) continue;
+      if (u.id) this.xchatUsersById.set(String(u.id), u);
+      if (u.name) this.xchatUsersByName.set(String(u.name).trim().toLowerCase(), u);
+      if (u.handle) {
+        const h = String(u.handle).trim().toLowerCase();
+        this.xchatUsersByName.set(h, u);
+        this.xchatUsersByName.set('@' + h, u);
+      }
+    }
+  }
+
+  async fetchXChatUsersByIds(userIds = []) {
+    const cleanIds = Array.from(new Set(
+      (userIds || []).map((id) => String(id || '').trim()).filter((id) => /^\d{1,24}$/.test(id))
+    ));
+    const missing = cleanIds.filter((id) => {
+      const cached = this.xchatUsersById.get(id);
+      return !cached || !cached.handle || !isRealAvatarUrl(cached.avatar);
+    });
+    if (missing.length === 0) return this.xchatUsersById;
+
+    for (let offset = 0; offset < missing.length; offset += 50) {
+      const batch = missing.slice(offset, offset + 50);
+      try {
+        const direct = await this.callGraphqlDirect(
+          'GetUsersByIdsForXChat',
+          { ids: batch, with_social_proof: false },
+          { referer: `${X_ORIGIN}/i/chat`, timeoutMs: 10000 }
+        );
+        if (direct && direct.body) {
+          const users = this.norm.DirectMessageNormalizer.parseXChatUsersGraphQL(direct.body);
+          this.cacheXChatUsers(users);
+        }
+      } catch {}
+    }
+    return this.xchatUsersById;
+  }
+
   async evalReadInbox(page, openKey = '') {
     const script = this.norm.readInboxScript;
     const expr = `(() => { var qyxInboxOpenKey = ${JSON.stringify(String(openKey || ''))}; var qyxNotificationCategory = null; return ${script}; })()`;
-    return await page.evaluate(expr).catch(() => null);
+    return await page.evaluate(expr).catch((err) => {
+      console.warn(`[qwitter-bridge] evalReadInbox error: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    });
   }
 
-  convertXChatRowsToConversations(rows) {
+  convertXChatRowsToConversations(rows, restConvMap = null) {
     const out = [];
     const now = Date.now();
+    const ownUserId = this.getOwnUserIdFromCookies();
+    const HYBRID_NEWER_MARGIN_MS = 12 * 3600 * 1000;
+
     for (let i = 0; i < (rows || []).length; i++) {
       const r = rows[i];
       if (!r) continue;
-      const cid = this.normalizeXChatConvId(r.id, r.path);
+      const meta = normalizeXChatConvMeta(r.id, r.path);
+      const cid = meta.id;
       if (!cid) continue;
+
       const existing = this.store.getDmConversation(cid);
-      const userInfo = this.enrichXChatUser(r.title);
-      const cleanPath = r.path && r.path.startsWith('/') ? r.path : `/i/chat/${cid}`;
+      const restConv = restConvMap ? (restConvMap.get(cid) || null) : null;
+      const split = splitGarbledXChatTitle(r.title);
+      const rawName = split.wasGarbled ? split.name : String(r.title || '').trim();
+      const rowTimeStr = String(r.time || split.time || '').trim();
+      const rowSnippet = String(r.text || split.snippet || '').trim();
+      const parsedRowTs = parseRelativeDmTimeToMs(rowTimeStr, now);
+
+      // Protect normal REST conversations that merely appear in /i/chat's unified inbox list!
+      // However, if a conversation is ALREADY marked encrypted (e.g. confirmed E2EE by GetInitialXChatPageQuery)
+      // OR XChat clearly has newer messages than REST, update its decrypted snippet/time cleanly!
+      const alreadyConfirmedE2ee = Boolean(existing && existing.encrypted);
+      const baseRest = restConv || (existing && !existing.encrypted && String(existing.path || '').startsWith('/messages/') ? existing : null);
+      if (baseRest && !alreadyConfirmedE2ee) {
+        const baseTs = Number(baseRest.sortTimestampMs) || 0;
+        const xchatClearlyNewer = parsedRowTs > 0 && baseTs > 0 && parsedRowTs > baseTs + HYBRID_NEWER_MARGIN_MS;
+        if (!xchatClearlyNewer) {
+          continue;
+        }
+        const mergedTitle = !isBogusDmTitle(baseRest.title) ? baseRest.title : (!isBogusDmTitle(rawName) ? rawName : '私信对话');
+        const mergedTime = parsedRowTs > 0 ? formatDmTimestampLabel(parsedRowTs, now) : (rowTimeStr || baseRest.time || '');
+        out.push({
+          id: cid,
+          domKey: String(r.id || `c:${cid}`),
+          title: mergedTitle,
+          handle: String(baseRest.handle || r.handle || ''),
+          avatar: pickBestAvatar(baseRest.avatar, r.avatar),
+          snippet: rowSnippet || String(baseRest.snippet || ''),
+          time: mergedTime,
+          sortTimestampMs: parsedRowTs,
+          unread: Boolean(r.unread || baseRest.unread),
+          path: meta.xchatPath,
+          isGroup: Boolean(meta.isGroup || baseRest.isGroup),
+          encrypted: true,
+        });
+        continue;
+      }
+
+      const peerId = !meta.isGroup ? extractPeerUserId(cid, ownUserId) : '';
+      const userById = peerId ? this.xchatUsersById.get(peerId) : null;
+      const userByName = userById || this.enrichXChatUser(r.handle || rawName);
+      const cleanName = !isBogusDmTitle(rawName) ? rawName : '';
+      const existingSplit = existing ? splitGarbledXChatTitle(existing.title) : null;
+      const existingCleanTitle = existing && !existingSplit?.wasGarbled && !isBogusDmTitle(existing.title)
+        ? existing.title : '';
+      const title = String(userByName?.name || existingCleanTitle || cleanName || '私信对话');
+      const handle = String(userByName?.handle || existing?.handle || r.handle || '');
+      const avatar = pickBestAvatar(userByName?.avatar, existing?.avatar, r.avatar);
+      // Prefer exact Snowflake timestamp (from GetInitialXChatPageQuery) when close to relative duration
+      const existingTs = Number(existing?.sortTimestampMs) || 0;
+      const keepExistingExactTs = existingTs > 100000 && existing?.exactTimestamp &&
+        (parsedRowTs === 0 || Math.abs(existingTs - parsedRowTs) < 14 * 24 * 3600 * 1000);
+      const sortTimestampMs = keepExistingExactTs
+        ? existingTs
+        : (parsedRowTs > 0 ? parsedRowTs : (existingTs > 100000 ? existingTs : (now - i * 1000)));
+      const formattedTime = sortTimestampMs > 100000
+        ? formatDmTimestampLabel(sortTimestampMs, now)
+        : (rowTimeStr || String(existing?.time || ''));
+
       out.push({
         id: cid,
         domKey: String(r.id || `c:${cid}`),
-        title: String(r.title || userInfo?.name || existing?.title || '加密私信'),
-        handle: String(userInfo?.handle || existing?.handle || ''),
-        avatar: String(r.avatar || userInfo?.avatar || existing?.avatar || ''),
-        snippet: String(r.text || existing?.snippet || ''),
-        time: String(r.time || existing?.time || ''),
-        sortTimestampMs: Number(existing?.sortTimestampMs) > 100000 ? Number(existing.sortTimestampMs) : (now - i * 1000),
+        title,
+        handle,
+        avatar,
+        snippet: rowSnippet || String(existing?.snippet || ''),
+        time: formattedTime,
+        sortTimestampMs,
+        exactTimestamp: Boolean(keepExistingExactTs || existing?.exactTimestamp),
         unread: Boolean(r.unread),
-        path: cleanPath,
-        isGroup: Boolean(existing?.isGroup || /^g:/i.test(cid)),
+        path: meta.xchatPath,
+        isGroup: Boolean(meta.isGroup || existing?.isGroup),
         encrypted: true,
       });
     }
     return out;
   }
 
-  convertXChatRowsToMessages(rows, convId, fallbackAvatar = '') {
+  async enrichAndHealDmConversations() {
+    this.store.cleanupBogusDmMessages();
+    const all = this.store.getDmConversations(200);
+    if (all.length === 0) return;
+
+    const now = Date.now();
+    const ownUserId = this.getOwnUserIdFromCookies();
+    const byId = new Map(all.map((c) => [c.id, c]));
+
+    // 1. Deduplicate any legacy `g<numeric>` group rows into their canonical numeric group ID
+    for (const c of all) {
+      const m = /^g:?(\d{10,24})$/i.exec(String(c.id || ''));
+      if (!m) continue;
+      const canonicalId = m[1];
+      const existingTarget = byId.get(canonicalId) || this.store.getDmConversation(canonicalId);
+      const split = splitGarbledXChatTitle(c.title);
+      const rawTime = String(c.time || split.time || '').trim();
+      const rawSnippet = String(c.snippet || split.snippet || '').trim();
+      const parsedTs = parseRelativeDmTimeToMs(rawTime, now);
+      const mergedTs = parsedTs > 0 ? parsedTs : Number(c.sortTimestampMs) || 0;
+      const targetTs = Number(existingTarget?.sortTimestampMs) || 0;
+      const xchatIsNewer = parsedTs > 0 && (targetTs === 0 || parsedTs > targetTs + 12 * 3600 * 1000);
+
+      const merged = existingTarget
+        ? {
+            ...existingTarget,
+            id: canonicalId,
+            isGroup: true,
+            avatar: pickBestAvatar(existingTarget.avatar, c.avatar),
+            title: !isBogusDmTitle(existingTarget.title)
+              ? existingTarget.title
+              : (!isBogusDmTitle(split.name) ? split.name : '群聊'),
+            snippet: xchatIsNewer && rawSnippet ? rawSnippet : (existingTarget.snippet || rawSnippet),
+            time: xchatIsNewer && parsedTs > 0 ? formatDmTimestampLabel(parsedTs, now) : (existingTarget.time || rawTime),
+            sortTimestampMs: xchatIsNewer ? mergedTs : Math.max(targetTs, parsedTs || 0),
+            path: xchatIsNewer ? `/i/chat/g${canonicalId}` : (existingTarget.path || `/i/chat/g${canonicalId}`),
+            encrypted: xchatIsNewer ? true : Boolean(existingTarget.encrypted),
+          }
+        : {
+            ...c,
+            id: canonicalId,
+            domKey: `c:g${canonicalId}`,
+            isGroup: true,
+            title: !isBogusDmTitle(split.name) ? split.name : '群聊',
+            snippet: rawSnippet,
+            time: parsedTs > 0 ? formatDmTimestampLabel(parsedTs, now) : rawTime,
+            sortTimestampMs: parsedTs > 0 ? parsedTs : mergedTs,
+            path: `/i/chat/g${canonicalId}`,
+            encrypted: true,
+          };
+
+      this.store.migrateDmConversationId(c.id, canonicalId);
+      this.store.upsertDmConversations([merged], true);
+      byId.delete(c.id);
+      byId.set(canonicalId, merged);
+    }
+
+    // 2. Collect all 1:1 peer IDs that need real name / @handle / pbs.twimg.com avatar resolution
+    const current = this.store.getDmConversations(200);
+    const peerIdsToFetch = [];
+    for (const c of current) {
+      if (c.isGroup) continue;
+      const peerId = extractPeerUserId(c.id, ownUserId);
+      if (!peerId) continue;
+      const split = splitGarbledXChatTitle(c.title);
+      if (!c.handle || !isRealAvatarUrl(c.avatar) || isBogusDmTitle(c.title) || split.wasGarbled) {
+        peerIdsToFetch.push(peerId);
+      }
+    }
+    if (peerIdsToFetch.length > 0) {
+      await this.fetchXChatUsersByIds(peerIdsToFetch);
+    }
+
+    // 3. Apply healed metadata (name, handle, avatar, de-garbled snippet/time/sortTimestampMs)
+    const healed = [];
+    for (const c of current) {
+      const split = splitGarbledXChatTitle(c.title);
+      const peerId = !c.isGroup ? extractPeerUserId(c.id, ownUserId) : '';
+      const peer = peerId ? this.xchatUsersById.get(peerId) : null;
+      let changed = false;
+      const next = { ...c };
+
+      if (split.wasGarbled) {
+        if (!isBogusDmTitle(split.name)) next.title = split.name;
+        if (split.snippet && !next.snippet) next.snippet = split.snippet;
+        if (split.time) {
+          const parsedTs = parseRelativeDmTimeToMs(split.time, now);
+          if (parsedTs > 0) {
+            if (!next.time || isRelativeTimeLabel(next.time)) {
+              next.time = formatDmTimestampLabel(parsedTs, now);
+            }
+            // Replace synthetic "just scraped" timestamps with real parsed relative timestamp
+            if (next.encrypted && (!next.sortTimestampMs || Math.abs(now - next.sortTimestampMs) < 36 * 3600 * 1000)) {
+              next.sortTimestampMs = parsedTs;
+            }
+          } else if (!next.time) {
+            next.time = split.time;
+          }
+        }
+        changed = true;
+      }
+
+      if (peer) {
+        if (peer.name && (isBogusDmTitle(next.title) || split.wasGarbled || next.title !== peer.name)) {
+          next.title = peer.name;
+          changed = true;
+        }
+        if (peer.handle && next.handle !== peer.handle) {
+          next.handle = peer.handle;
+          changed = true;
+        }
+        const bestAv = pickBestAvatar(peer.avatar, next.avatar);
+        if (bestAv && bestAv !== next.avatar) {
+          next.avatar = bestAv;
+          changed = true;
+        }
+      }
+
+      if (next.time && isRelativeTimeLabel(next.time)) {
+        const parsedTs = parseRelativeDmTimeToMs(next.time, now);
+        if (parsedTs > 0) {
+          next.time = formatDmTimestampLabel(parsedTs, now);
+          if (next.encrypted && (!next.sortTimestampMs || Math.abs(now - next.sortTimestampMs) < 36 * 3600 * 1000)) {
+            next.sortTimestampMs = parsedTs;
+          }
+          changed = true;
+        }
+      }
+
+      if (changed) healed.push(next);
+    }
+
+    if (healed.length > 0) {
+      this.store.upsertDmConversations(healed, true);
+    }
+  }
+
+  convertXChatRowsToMessages(rows, convId, fallbackAvatar = '', convMeta = null, peerUser = null) {
     const out = [];
-    const baseTs = Date.now() - Math.max(1, (rows || []).length) * 1000;
-    for (let i = 0; i < (rows || []).length; i++) {
-      const r = rows[i];
+    const ownMeta = this.store.getSessionMeta();
+    const isGroup = Boolean(convMeta?.isGroup);
+    const filtered = [];
+    for (const r of (rows || [])) {
       if (!r || !r.id) continue;
-      const userInfo = this.enrichXChatUser(r.title);
+      const cleanedText = cleanDmMessageText(r.text || '');
+      const hasAttachment = Boolean(r.mediaUrl || r.sharedTweetPath);
+      if (!hasAttachment && isPlaceholderDmMessageText(cleanedText)) continue;
+      filtered.push({ ...r, text: cleanedText });
+    }
+    const baseTs = Date.now() - Math.max(1, filtered.length) * 1000;
+    for (let i = 0; i < filtered.length; i++) {
+      const r = filtered[i];
+      const outgoing = Boolean(r.outgoing);
+      const userInfo = outgoing
+        ? null
+        : (!isGroup && peerUser ? peerUser : this.enrichXChatUser(r.title));
+      const cleanRawSender = !isBogusDmTitle(r.title) && !/^(?:我|你|you)$/i.test(String(r.title || '').trim())
+        ? String(r.title || '').trim() : '';
+      const senderName = outgoing
+        ? String(ownMeta.name || ownMeta.handle || '')
+        : String(userInfo?.name || cleanRawSender || (!isGroup ? (convMeta?.title || '') : ''));
+      const senderHandle = outgoing
+        ? String(ownMeta.handle || '')
+        : String(userInfo?.handle || (!isGroup ? (convMeta?.handle || '') : ''));
+      const senderAvatar = outgoing
+        ? pickBestAvatar(ownMeta.avatar)
+        : pickBestAvatar(userInfo?.avatar, r.avatar, !isGroup ? fallbackAvatar : '');
+
       out.push({
         id: String(r.id),
         conversationId: convId,
-        senderId: String(userInfo?.id || ''),
-        senderName: String(r.title || userInfo?.name || ''),
-        senderHandle: String(userInfo?.handle || ''),
-        senderAvatar: String(r.avatar || userInfo?.avatar || (!r.outgoing ? fallbackAvatar : '') || ''),
+        senderId: outgoing ? this.getOwnUserIdFromCookies() : String(userInfo?.id || ''),
+        senderName,
+        senderHandle,
+        senderAvatar: isDefaultAvatarUrl(senderAvatar) && !isGroup && isRealAvatarUrl(fallbackAvatar)
+          ? pickBestAvatar(fallbackAvatar)
+          : senderAvatar,
         text: String(r.text || ''),
         mediaUrl: String(r.mediaUrl || ''),
         videoSources: [],
@@ -3272,9 +3562,9 @@ export class XBridgeEngine {
         reactions: [],
         edited: false,
         sharedTweetPath: String(r.sharedTweetPath || ''),
-        time: String(r.time || ''),
+        time: normalizeXChatMessageTime(r.time || ''),
         timestampMs: baseTs + i * 1000,
-        outgoing: Boolean(r.outgoing),
+        outgoing,
         pending: false,
       });
     }
@@ -3428,22 +3718,98 @@ export class XBridgeEngine {
       if (xchatConvs.length > 0) {
         this.store.upsertDmConversations(xchatConvs, false);
       }
+      await this.fetchXChatInboxCatalog().catch(() => {});
+      await this.enrichAndHealDmConversations().catch(() => {});
+      // Kick off non-blocking background full inbox scroll + E2EE thread pre-warming!
+      this.startXChatInboxAndThreadsSync({ includeInboxScroll: true, includePrewarm: true });
+      const allNow = this.store.getDmConversations(80);
+      const encCount = allNow.filter((c) => c.encrypted).length;
       return {
         ok: true,
         unlocked: true,
-        encryptedCount: xchatConvs.length,
-        conversations: this.store.getDmConversations(80),
+        encryptedCount: encCount || xchatConvs.length,
+        conversations: allNow,
       };
     }, 60000);
   }
 
-  async syncXChatInboxFromBrowser() {
+  /**
+   * Pure HTTP (~200ms) discovery of ALL XChat E2EE conversations and their exact
+   * Snowflake latest-message timestamps via `GetInitialXChatPageQuery`.
+   */
+  async fetchXChatInboxCatalog() {
+    const direct = await this.callGraphqlDirect(
+      'GetInitialXChatPageQuery',
+      {
+        max_local_sequence_id: '0',
+        query_settings: {
+          conversation_event_limit: 200,
+          inbox_conversation_event_limit: 5,
+          inbox_conversation_limit: 100,
+          user_event_limit: 500,
+        },
+        message_pull_version: 0,
+      },
+      { referer: `${X_ORIGIN}/i/chat`, timeoutMs: 12000 }
+    );
+    if (!direct || !direct.body) return { e2eeIds: new Set(), count: 0 };
+    const parsed = parseXChatInboxCatalogResponse(direct.body);
+    if (!parsed.items.length) return { e2eeIds: new Set(), count: 0 };
+
+    const now = Date.now();
+    const e2eeIds = new Set();
+    const toUpsert = [];
+    for (const item of parsed.items) {
+      if (item.isDeleted) {
+        const existingDel = this.store.getDmConversation(item.id);
+        if (existingDel && !existingDel.unread && existingDel.encrypted) {
+          this.store.deleteDmConversation(item.id);
+        }
+        continue;
+      }
+      if (!item.hasE2eeKeys) continue;
+      e2eeIds.add(item.id);
+      const existing = this.store.getDmConversation(item.id);
+      const prevTs = Number(existing?.sortTimestampMs) || 0;
+      const exactTs = item.latestMessageMs > 0 ? item.latestMessageMs : prevTs;
+      const sortTimestampMs = Math.max(prevTs, exactTs);
+      // If XChat has newer encrypted activity than our stored REST timestamp, mark sync dirty so backfill runs
+      if (exactTs > prevTs + 60 * 1000) {
+        const prevSync = this.store.getDmSyncState(item.id);
+        if (prevSync.fullySynced) {
+          this.store.setDmSyncState(item.id, { fullySynced: false });
+        }
+      }
+      toUpsert.push({
+        id: item.id,
+        domKey: existing?.domKey || `c:${item.isGroup ? 'g' + item.id : item.id}`,
+        title: existing && !isBogusDmTitle(existing.title) ? existing.title : (item.isGroup ? '群聊' : '私信对话'),
+        handle: String(existing?.handle || ''),
+        avatar: pickBestAvatar(existing?.avatar),
+        snippet: String(existing?.snippet || ''),
+        time: exactTs > 0 ? formatDmTimestampLabel(exactTs, now) : String(existing?.time || ''),
+        sortTimestampMs: exactTs > 0 ? exactTs : sortTimestampMs,
+        exactTimestamp: exactTs > 0,
+        unread: Boolean(existing?.unread),
+        path: item.xchatPath,
+        isGroup: Boolean(item.isGroup || existing?.isGroup),
+        encrypted: true,
+      });
+    }
+    if (toUpsert.length > 0) {
+      this.store.upsertDmConversations(toUpsert, true);
+    }
+    this.xchatCatalogFetchedAt = Date.now();
+    return { e2eeIds, count: e2eeIds.size };
+  }
+
+  async syncXChatInboxFromBrowser(restConvMap = null) {
     return this.withLock('xchat:inbox', async () => {
       const page = await this.ensureSignedInSession();
       await page.goto(`${X_ORIGIN}/i/chat`, { waitUntil: 'domcontentloaded', timeout: 25000 });
       let snap = null;
       for (let i = 0; i < 12; i++) {
-        await sleep(900);
+        await sleep(850);
         const pinSt = await this.inspectXChatPinScreen(page);
         if (pinSt.onPinRoute || pinSt.pinInputRect) {
           this.store.setKv('xchat_e2ee_state', { unlocked: false, unlockedAt: 0 });
@@ -3458,25 +3824,233 @@ export class XBridgeEngine {
         }
         return { locked: Boolean(snap && snap.locked), conversations: [] };
       }
+
+      // Scroll the virtualized /i/chat conversation sidebar downward to capture ALL encrypted snippets!
+      const rowsById = new Map();
+      const collectRows = (list) => {
+        let added = 0;
+        for (const row of (list || [])) {
+          const cid = normalizeXChatConvMeta(row.id, row.path).id;
+          if (!cid) continue;
+          const prev = rowsById.get(cid);
+          if (!prev) {
+            rowsById.set(cid, row);
+            added++;
+          } else if (!prev.text && row.text) {
+            rowsById.set(cid, { ...prev, ...row, avatar: pickBestAvatar(row.avatar, prev.avatar) });
+          }
+        }
+        return added;
+      };
+      collectRows(snap.rows);
+
+      let stagnant = 0;
+      for (let step = 0; step < 6; step++) {
+        // Yield immediately if user tapped into a specific encrypted chat!
+        if (this.priorityXChatConvId) break;
+        const scrolled = await page.evaluate(() => {
+          const scopes = [document.body];
+          for (let i = 0; i < scopes.length && i < 24; i++) {
+            for (const el of scopes[i].querySelectorAll('*')) {
+              if (el.shadowRoot) scopes.push(el.shadowRoot);
+            }
+          }
+          let best = null;
+          for (const sc of scopes) {
+            const firstItem = sc.querySelector('[data-testid^="dm-conversation-item-"], [role="option"]');
+            if (firstItem) {
+              for (let p = firstItem.parentElement; p; p = p.parentElement) {
+                if (p.scrollHeight > p.clientHeight + 40 && p.clientHeight > 120) {
+                  best = p;
+                  break;
+                }
+              }
+            }
+            if (best) break;
+          }
+          if (!best) return { moved: false, atBottom: true };
+          const before = best.scrollTop;
+          const maxTop = Math.max(0, best.scrollHeight - best.clientHeight);
+          const nextTop = Math.min(maxTop, before + Math.max(320, Math.round(best.clientHeight * 0.8)));
+          best.scrollTop = nextTop;
+          best.dispatchEvent(new Event('scroll', { bubbles: true }));
+          return { moved: Math.abs(best.scrollTop - before) > 8, atBottom: best.scrollTop >= maxTop - 16 };
+        }).catch(() => ({ moved: false, atBottom: true }));
+        if (!scrolled.moved) break;
+        await sleep(750);
+        const nextSnap = await this.evalReadInbox(page, '');
+        if (!nextSnap || nextSnap.locked) break;
+        const added = collectRows(nextSnap.rows);
+        if (added === 0) {
+          stagnant++;
+          if (stagnant >= 2 || scrolled.atBottom) break;
+        } else {
+          stagnant = 0;
+        }
+      }
+
       this.lastXChatInboxSyncAt = Date.now();
       await this.persistContextCookies();
-      const convs = this.convertXChatRowsToConversations(snap.rows || []);
+      const allRows = Array.from(rowsById.values());
+      const convs = this.convertXChatRowsToConversations(allRows, restConvMap);
       if (convs.length > 0) {
         this.store.upsertDmConversations(convs, false);
       }
+      await this.enrichAndHealDmConversations().catch(() => {});
       return { locked: false, conversations: convs };
-    }, 40000);
+    }, 55000);
   }
 
-  async syncXChatMessagesFromBrowser(cleanId, { loadOlder = false } = {}) {
+  startXChatInboxAndThreadsSync({ includeInboxScroll = true, includePrewarm = true } = {}) {
+    if (!this.isXChatUnlocked() || this.xchatInboxSyncInFlight) return;
+    this.xchatInboxSyncInFlight = true;
+    (async () => {
+      if (includeInboxScroll && !this.priorityXChatConvId) {
+        await this.syncXChatInboxFromBrowser().catch(() => {});
+      }
+      if (includePrewarm) {
+        await this.runXChatPrewarmLoop().catch(() => {});
+      }
+    })()
+      .catch(() => {})
+      .finally(() => {
+        this.xchatInboxSyncInFlight = false;
+      });
+  }
+
+  async runXChatPrewarmLoop() {
+    if (this.xchatPrewarmInFlight || !this.isXChatUnlocked()) return;
+    this.xchatPrewarmInFlight = true;
+    try {
+      const convs = this.store.getDmConversations(80).filter((c) => c.encrypted);
+      for (const c of convs.slice(0, 14)) {
+        if (!this.store.getSessionMeta().signedIn || !this.isXChatUnlocked()) break;
+        // Immediately yield if the user opened a specific encrypted chat!
+        if (this.priorityXChatConvId && this.priorityXChatConvId !== c.id) {
+          await sleep(1500);
+          if (this.priorityXChatConvId && this.priorityXChatConvId !== c.id) break;
+        }
+        const sync = this.store.getDmSyncState(c.id);
+        if (sync.fullySynced && this.store.getDmMessageCount(c.id) > 0) continue;
+        if (this.dmBackfillInFlight.has(c.id)) continue;
+        await this.syncXChatMessagesFromBrowser(c.id, { fullHistory: true, maxScrollSteps: 14, isPrewarm: true }).catch(() => {});
+        await sleep(400);
+      }
+    } finally {
+      this.xchatPrewarmInFlight = false;
+    }
+  }
+
+  startXChatMessageBackfill(rawConvId, { fullHistory = true, priority = false } = {}) {
+    const cleanId = normalizeXChatConvMeta(rawConvId).id || String(rawConvId || '').replace(/^c:/i, '').trim();
+    if (!cleanId || !this.isXChatUnlocked()) return null;
+    if (priority) {
+      this.priorityXChatConvId = cleanId;
+    }
+    const existingPromise = this.xchatBackfillPromises.get(cleanId);
+    if (existingPromise) return existingPromise;
+
+    this.dmBackfillInFlight.add(cleanId);
+    const p = this.syncXChatMessagesFromBrowser(cleanId, {
+      fullHistory,
+      maxScrollSteps: fullHistory ? 22 : 2,
+      isPrewarm: false,
+    })
+      .catch((err) => {
+        console.warn(`[qwitter-bridge] XChat backfill error conv=${cleanId}: ${err instanceof Error ? err.message : String(err)}`);
+        return { locked: false, messages: [], hasOlder: true };
+      })
+      .finally(() => {
+        this.dmBackfillInFlight.delete(cleanId);
+        this.xchatBackfillPromises.delete(cleanId);
+        if (this.priorityXChatConvId === cleanId) {
+          this.priorityXChatConvId = '';
+        }
+      });
+    this.xchatBackfillPromises.set(cleanId, p);
+    return p;
+  }
+
+  resolveXChatRoutePath(cleanId, existingConv = null) {
+    if (existingConv && typeof existingConv.path === 'string' && existingConv.path.startsWith('/i/chat/')) {
+      return existingConv.path;
+    }
+    const meta = normalizeXChatConvMeta(cleanId, existingConv?.path || '');
+    return meta.xchatPath || `/i/chat/${encodeURIComponent(cleanId)}`;
+  }
+
+  persistMergedXChatMessages(cleanId, mergedRows, { existingConv, peerUser, headerAvatar, isGroup, reachedTop, pagesFetched }) {
+    const bestPeerAvatar = pickBestAvatar(peerUser?.avatar, existingConv?.avatar, headerAvatar);
+    let msgs = this.convertXChatRowsToMessages(
+      mergedRows,
+      cleanId,
+      bestPeerAvatar,
+      existingConv || { id: cleanId, isGroup },
+      peerUser
+    );
+    if (msgs.length === 0) return [];
+
+    // For hybrid conversations that also hold historical numeric REST messages,
+    // deduplicate echoed REST messages and place newer E2EE messages strictly after maxRestTs.
+    const restStats = this.store.getDmRestMessageStats(cleanId);
+    if (restStats.restCount > 0) {
+      const deduped = msgs.filter((m) => {
+        const t = String(m.text || '').trim();
+        return !t || !restStats.recentTexts.has(t);
+      });
+      if (deduped.length > 0) msgs = deduped;
+      const baseTs = Math.max(restStats.maxRestTs + 60 * 1000, Date.now() - msgs.length * 1000);
+      msgs = msgs.map((m, idx) => ({ ...m, timestampMs: baseTs + idx * 1000 }));
+    }
+
+    this.store.replaceXChatDomMessages(cleanId, msgs);
+    this.xchatLastMsgSyncAt.set(cleanId, Date.now());
+    this.store.setDmSyncState(cleanId, {
+      fullySynced: Boolean(reachedTop),
+      pagesFetched: Math.max(1, Number(pagesFetched) || 1),
+    });
+
+    if (existingConv) {
+      const lastMsg = msgs[msgs.length - 1];
+      const snippetText = lastMsg?.text
+        ? (lastMsg.outgoing ? `你: ${lastMsg.text}` : lastMsg.text)
+        : (lastMsg?.mediaUrl ? '[图片]' : '');
+      const updatedConv = {
+        ...existingConv,
+        title: peerUser?.name || existingConv.title,
+        handle: peerUser?.handle || existingConv.handle,
+        avatar: pickBestAvatar(peerUser?.avatar, existingConv.avatar, headerAvatar),
+        snippet: snippetText || existingConv.snippet || '',
+      };
+      this.store.upsertDmConversations([updatedConv], true);
+    }
+    return msgs;
+  }
+
+  async syncXChatMessagesFromBrowser(rawConvId, { loadOlder = false, fullHistory = false, maxScrollSteps = 20, isPrewarm = false } = {}) {
+    const meta = normalizeXChatConvMeta(rawConvId);
+    const cleanId = meta.id || String(rawConvId || '').replace(/^c:/i, '').trim();
+    const doFullScroll = Boolean(fullHistory || loadOlder);
+    const lockTimeoutMs = doFullScroll ? 95000 : 35000;
+
     return this.withLock(`xchat:msgs:${cleanId}`, async () => {
       const page = await this.ensureSignedInSession();
-      const targetUrl = `${X_ORIGIN}/i/chat/${encodeURIComponent(cleanId)}`;
-      if (!page.url().includes(`/i/chat/${cleanId}`)) {
+      const existingConv = this.store.getDmConversation(cleanId);
+      const isGroup = Boolean(existingConv?.isGroup || meta.isGroup);
+      const routePath = this.resolveXChatRoutePath(cleanId, existingConv);
+      const targetUrl = `${X_ORIGIN}${routePath}`;
+      if (!page.url().includes(routePath)) {
         await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
       }
+      const realMsgsOf = (s) => (s && Array.isArray(s.messages))
+        ? s.messages.filter((m) => Boolean(m && (m.mediaUrl || m.sharedTweetPath || !isPlaceholderDmMessageText(cleanDmMessageText(m.text || '')))))
+        : [];
+
       let snap = null;
-      for (let i = 0; i < 12; i++) {
+      let clickedRowFallback = false;
+      let stableTicks = 0;
+      let bestRealCount = 0;
+      for (let i = 0; i < 14; i++) {
         await sleep(850);
         const pinSt = await this.inspectXChatPinScreen(page);
         if (pinSt.onPinRoute || pinSt.pinInputRect) {
@@ -3484,59 +4058,229 @@ export class XBridgeEngine {
           return { locked: true, messages: [], hasOlder: false };
         }
         snap = await this.evalReadInbox(page, '');
-        if (snap && (snap.locked || snap.messages.length > 0 || snap.empty)) break;
+        if (snap && snap.locked) break;
+        const realCount = realMsgsOf(snap).length;
+        if (realCount > 0) {
+          if (realCount > bestRealCount) {
+            bestRealCount = realCount;
+            stableTicks = 0;
+          } else {
+            stableTicks++;
+          }
+          // Let XChat finish decrypting the initial page instead of breaking at the first 1-2 mounted bubbles
+          if (stableTicks >= 1 || i >= 8) break;
+        } else if (snap && snap.empty && i >= 3) {
+          break;
+        }
+        // If XChat redirected a group/encrypted deep-link back to /i/chat inbox, click the matching row in sidebar!
+        if (!clickedRowFallback && i >= 3 && snap && Array.isArray(snap.rows) && snap.rows.length > 0) {
+          const matchedRow = snap.rows.find((row) => {
+            const rm = normalizeXChatConvMeta(row.id, row.path);
+            return rm.id === cleanId;
+          });
+          if (matchedRow && matchedRow.id) {
+            clickedRowFallback = true;
+            await this.evalReadInbox(page, matchedRow.id);
+          }
+        }
       }
       if (!snap || snap.locked) {
         return { locked: Boolean(snap && snap.locked), messages: [], hasOlder: false };
       }
-      if (loadOlder) {
-        for (let step = 0; step < 2; step++) {
-          await page.evaluate(() => {
+
+      const ownUserId = this.getOwnUserIdFromCookies();
+      const peerId = !isGroup ? extractPeerUserId(cleanId, ownUserId) : '';
+      if (peerId) {
+        await this.fetchXChatUsersByIds([peerId]).catch(() => {});
+      }
+      const peerUser = peerId ? this.xchatUsersById.get(peerId) : null;
+
+      // Collect bottom (newest) slice and IMMEDIATELY persist to SQLite so waiting phone gets instant results!
+      const slices = [];
+      const firstReal = realMsgsOf(snap);
+      if (firstReal.length > 0) slices.push(firstReal);
+      let mergedRows = mergeXChatChronologicalSlices(slices);
+      let reachedTop = Boolean(snap.scrollerInfo ? snap.scrollerInfo.atTop : !snap.hasOlderMessages);
+      let pagesFetched = 1;
+
+      if (mergedRows.length > 0) {
+        this.persistMergedXChatMessages(cleanId, mergedRows, {
+          existingConv,
+          peerUser,
+          headerAvatar: snap.headerAvatar,
+          isGroup,
+          reachedTop: !doFullScroll ? false : (reachedTop && !snap.hasOlderMessages),
+          pagesFetched,
+        });
+      }
+
+      // Scroll UP step-by-step through XChat's virtualized message scroller to trigger GetConversationPageQuery
+      // and collect ALL older decrypted messages!
+      if (doFullScroll && mergedRows.length > 0) {
+        const stepsLimit = Math.max(2, Math.min(28, Number(maxScrollSteps) || 20));
+        let stagnantSteps = 0;
+        let lastScrollHeight = Number(snap.scrollerInfo?.scrollHeight) || 0;
+
+        for (let step = 0; step < stepsLimit; step++) {
+          // If pre-warming in background and user opened another chat, yield immediately!
+          if (isPrewarm && this.priorityXChatConvId && this.priorityXChatConvId !== cleanId) break;
+
+          const scrollRes = await page.evaluate(() => {
             const scopes = [document.body];
             for (let i = 0; i < scopes.length && i < 24; i++) {
               for (const el of scopes[i].querySelectorAll('*')) {
                 if (el.shadowRoot) scopes.push(el.shadowRoot);
               }
             }
+            let scroller = null;
             for (const sc of scopes) {
-              const s = sc.querySelector('[data-testid="dm-message-scroller"], [data-testid="dm-message-list"], [role="log"]');
-              if (s && s.scrollHeight > s.clientHeight + 20) {
-                const colRev = getComputedStyle(s).flexDirection === 'column-reverse';
-                if (colRev) s.scrollTop = -(s.scrollHeight - s.clientHeight);
-                else s.scrollTop = 0;
+              const direct = sc.querySelector('[data-testid="dm-message-scroller"]');
+              if (direct && direct.scrollHeight > direct.clientHeight + 10) {
+                scroller = direct;
+                break;
               }
+              const list = sc.querySelector('[data-testid="dm-message-list"], [role="log"]');
+              if (list) {
+                for (let p = list; p; p = p.parentElement) {
+                  if (p.scrollHeight > p.clientHeight + 10 && p.clientHeight > 80) {
+                    scroller = p;
+                    break;
+                  }
+                }
+              }
+              if (scroller) break;
             }
-          }).catch(() => {});
-          await sleep(1100);
+            if (!scroller) return { found: false, moved: false, atTop: true, sh: 0 };
+            const colRev = getComputedStyle(scroller).flexDirection === 'column-reverse';
+            const maxSpan = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+            const before = scroller.scrollTop;
+            const delta = Math.max(360, Math.round(scroller.clientHeight * 0.78));
+            if (colRev) {
+              const target = Math.max(-maxSpan, before - delta);
+              scroller.scrollTop = target;
+            } else {
+              const target = Math.max(0, before - delta);
+              scroller.scrollTop = target;
+            }
+            scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+            try {
+              scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -delta, bubbles: true, cancelable: true }));
+            } catch {}
+            const after = scroller.scrollTop;
+            const atTop = maxSpan <= 20 || (colRev ? Math.abs(after) >= maxSpan - 24 : after <= 24);
+            return {
+              found: true,
+              moved: Math.abs(after - before) > 8,
+              atTop,
+              sh: scroller.scrollHeight,
+              ch: scroller.clientHeight,
+            };
+          }).catch(() => ({ found: false, moved: false, atTop: true, sh: 0 }));
+
+          if (!scrollRes.found) {
+            reachedTop = true;
+            break;
+          }
+
+          // Wait for XChat to fetch older page via GetConversationPageQuery + WebCrypto decrypt
+          await sleep(scrollRes.atTop ? 1350 : 950);
+          const nextSnap = await this.evalReadInbox(page, '');
+          if (!nextSnap || nextSnap.locked) break;
+          snap = nextSnap;
+          pagesFetched++;
+
+          const sliceMsgs = realMsgsOf(nextSnap);
+          const prevCount = mergedRows.length;
+          if (sliceMsgs.length > 0) {
+            slices.push(sliceMsgs);
+            mergedRows = mergeXChatChronologicalSlices(slices);
+          }
+
+          const newSh = Number(nextSnap.scrollerInfo?.scrollHeight) || scrollRes.sh || 0;
+          const heightGrew = newSh > lastScrollHeight + 24;
+          if (newSh > lastScrollHeight) lastScrollHeight = newSh;
+
+          const addedCount = mergedRows.length - prevCount;
+          if (addedCount > 0 || heightGrew) {
+            stagnantSteps = 0;
+            // Stream newly decrypted messages to SQLite every 2 steps so phone updates live!
+            if (addedCount > 0 && (step % 2 === 1 || step === 0)) {
+              this.persistMergedXChatMessages(cleanId, mergedRows, {
+                existingConv,
+                peerUser,
+                headerAvatar: snap.headerAvatar,
+                isGroup,
+                reachedTop: false,
+                pagesFetched,
+              });
+            }
+          } else {
+            stagnantSteps++;
+            const nowAtTop = Boolean(nextSnap.scrollerInfo ? nextSnap.scrollerInfo.atTop : scrollRes.atTop);
+            if (nowAtTop && stagnantSteps >= 2) {
+              reachedTop = true;
+              break;
+            }
+            if (!scrollRes.moved && stagnantSteps >= 2) {
+              reachedTop = true;
+              break;
+            }
+          }
         }
-        snap = await this.evalReadInbox(page, '') || snap;
       }
+
       await this.persistContextCookies();
-      const existingConv = this.store.getDmConversation(cleanId);
-      const msgs = this.convertXChatRowsToMessages(snap.messages || [], cleanId, snap.headerAvatar || existingConv?.avatar || '');
-      if (msgs.length > 0) {
-        this.store.upsertDmMessages(cleanId, msgs);
+      const finalMsgs = mergedRows.length > 0
+        ? this.persistMergedXChatMessages(cleanId, mergedRows, {
+            existingConv,
+            peerUser,
+            headerAvatar: snap.headerAvatar,
+            isGroup,
+            reachedTop,
+            pagesFetched,
+          })
+        : [];
+      if (finalMsgs.length === 0) {
+        console.warn(`[qwitter-bridge] XChat sync 0 msgs conv=${cleanId} url=${page.url()} diag=${snap.diag || ''}`);
+        this.store.cleanupBogusDmMessages();
+      } else {
+        console.log(`[qwitter-bridge] XChat synced conv=${cleanId} msgs=${finalMsgs.length} pages=${pagesFetched} reachedTop=${reachedTop} diag=${snap.diag || ''}`);
       }
-      return { locked: false, messages: msgs, hasOlder: Boolean(snap.hasOlderMessages) };
-    }, 45000);
+      return { locked: false, messages: finalMsgs, hasOlder: !reachedTop };
+    }, lockTimeoutMs);
   }
 
   async fetchDmInbox({ refresh = false, dispatchPushes = false } = {}) {
     const cached = this.store.getDmConversations(80);
     const e2eeUnlocked = this.isXChatUnlocked();
+    const needsHeal = cached.some((c) =>
+      /^g:?\d{10,24}$/i.test(String(c.id || '')) ||
+      isBogusDmTitle(c.title) ||
+      splitGarbledXChatTitle(c.title).wasGarbled ||
+      (!c.isGroup && (!c.handle || !isRealAvatarUrl(c.avatar)))
+    );
+    const catalogStale = Date.now() - this.xchatCatalogFetchedAt > 120 * 1000;
     if (!refresh && cached.length > 0) {
-      if (e2eeUnlocked && Date.now() - this.lastXChatInboxSyncAt > 90 * 1000 && !this.busy) {
-        this.syncXChatInboxFromBrowser().catch(() => {});
+      if (catalogStale) {
+        await this.fetchXChatInboxCatalog().catch(() => {});
       }
-      return { conversations: cached, e2eeUnlocked, fromCache: true };
+      if (needsHeal || catalogStale) {
+        await this.enrichAndHealDmConversations().catch(() => {});
+      }
+      if (e2eeUnlocked && Date.now() - this.lastXChatInboxSyncAt > 90 * 1000) {
+        this.startXChatInboxAndThreadsSync({ includeInboxScroll: true, includePrewarm: true });
+      }
+      return { conversations: this.store.getDmConversations(80), e2eeUnlocked, fromCache: !needsHeal && !catalogStale };
     }
 
     const ownHandle = this.store.getSessionMeta().handle || '';
     const ownUserId = this.getOwnUserIdFromCookies();
     let convs = [];
 
-    const headers = this.buildHttpHeaders(`${X_ORIGIN}/messages`);
-    if (headers) {
+    // Run REST inbox + pure HTTP XChat catalog IN PARALLEL (~300ms total, NEVER blocks on Playwright!)
+    const restPromise = (async () => {
+      const headers = this.buildHttpHeaders(`${X_ORIGIN}/messages`);
+      if (!headers) return;
       try {
         const url = `${X_ORIGIN}/i/api/1.1/dm/inbox_initial_state.json?${DM_COMMON_QUERY}`;
         const resp = await fetch(url, { headers, signal: AbortSignal.timeout(12000) });
@@ -3553,11 +4297,43 @@ export class XBridgeEngine {
           }
         }
       } catch {}
-    }
+    })();
+
+    const catalogPromise = this.fetchXChatInboxCatalog().catch(() => ({ e2eeIds: new Set(), count: 0 }));
+    const [, catalogRes] = await Promise.all([restPromise, catalogPromise]);
+    const confirmedE2eeIds = catalogRes?.e2eeIds || new Set();
 
     if (convs.length > 0) {
+      const normalizedRest = convs.map((c) => {
+        const prev = this.store.getDmConversation(c.id);
+        const isConfirmedE2ee = confirmedE2eeIds.has(c.id);
+        const prevIsNewerHybrid = Boolean(
+          prev && prev.encrypted &&
+          (isConfirmedE2ee || Number(prev.sortTimestampMs) > Number(c.sortTimestampMs) + 12 * 3600 * 1000) &&
+          !splitGarbledXChatTitle(prev.title).wasGarbled
+        );
+        if (prevIsNewerHybrid) {
+          const bestTs = Math.max(Number(c.sortTimestampMs) || 0, Number(prev.sortTimestampMs) || 0);
+          return {
+            ...c,
+            avatar: pickBestAvatar(c.avatar, prev.avatar),
+            snippet: prev.snippet || c.snippet,
+            time: bestTs > 0 ? formatDmTimestampLabel(bestTs) : (prev.time || c.time),
+            sortTimestampMs: bestTs,
+            exactTimestamp: Boolean(prev.exactTimestamp),
+            path: prev.path && prev.path.startsWith('/i/chat/') ? prev.path : `/i/chat/${c.isGroup ? 'g' : ''}${c.id}`,
+            encrypted: true,
+          };
+        }
+        return {
+          ...c,
+          avatar: pickBestAvatar(c.avatar),
+          path: `/messages/${c.id}`,
+          encrypted: false,
+        };
+      });
       const isBaseline = !this.baselineDmSynced;
-      const newlyUpdated = this.store.upsertDmConversations(convs, isBaseline);
+      const newlyUpdated = this.store.upsertDmConversations(normalizedRest, isBaseline);
       this.baselineDmSynced = true;
       if (dispatchPushes && !isBaseline && newlyUpdated.length > 0) {
         const pushCfg = this.sharedStore.getPushConfig();
@@ -3581,9 +4357,13 @@ export class XBridgeEngine {
       }
     }
 
-    // If user unlocked XChat E2EE via PIN, also merge decrypted encrypted conversations from persistent Firefox!
-    if (this.isXChatUnlocked() && (refresh || Date.now() - this.lastXChatInboxSyncAt > 60 * 1000)) {
-      await this.syncXChatInboxFromBrowser().catch(() => {});
+    // Re-apply exact E2EE catalog timestamps & resolve any missing 1:1 peer names/handles/avatars (~200ms)
+    await this.enrichAndHealDmConversations().catch(() => {});
+
+    // NEVER block HTTP refresh waiting on Playwright sidebar scroll!
+    // Kick off non-blocking background XChat sidebar scroll + E2EE thread pre-warming instead.
+    if (this.isXChatUnlocked()) {
+      this.startXChatInboxAndThreadsSync({ includeInboxScroll: true, includePrewarm: true });
     }
 
     return {
@@ -3706,15 +4486,45 @@ export class XBridgeEngine {
   }
 
   buildDmMessagesPayload(cleanId, messages, fromCache) {
+    const convMeta = this.store.getDmConversation(cleanId);
+    const peerAvatar = convMeta && !convMeta.isGroup && isRealAvatarUrl(convMeta.avatar) ? convMeta.avatar : '';
+    const sanitized = [];
+    for (const m of (messages || [])) {
+      if (!m) continue;
+      const isDomMsg = String(m.id || '').startsWith('m:');
+      if (isDomMsg && !m.mediaUrl && !m.sharedTweetPath && isPlaceholderDmMessageText(m.text)) {
+        continue;
+      }
+      const normTime = isDomMsg ? normalizeXChatMessageTime(m.time) : m.time;
+      if (!m.outgoing && convMeta && !convMeta.isGroup) {
+        const needsAv = peerAvatar && isDefaultAvatarUrl(m.senderAvatar);
+        const needsName = !m.senderName && convMeta.title && !isBogusDmTitle(convMeta.title);
+        const needsHandle = !m.senderHandle && convMeta.handle;
+        if (needsAv || needsName || needsHandle || normTime !== m.time) {
+          sanitized.push({
+            ...m,
+            time: normTime,
+            senderAvatar: needsAv ? peerAvatar : m.senderAvatar,
+            senderName: needsName ? convMeta.title : m.senderName,
+            senderHandle: needsHandle ? convMeta.handle : m.senderHandle,
+          });
+          continue;
+        }
+      } else if (normTime !== m.time) {
+        sanitized.push({ ...m, time: normTime });
+        continue;
+      }
+      sanitized.push(m);
+    }
     const totalCached = this.store.getDmMessageCount(cleanId);
     const sync = this.store.getDmSyncState(cleanId);
-    const oldestTs = messages.length > 0 ? (Number(messages[0].timestampMs) || 0) : 0;
+    const oldestTs = sanitized.length > 0 ? (Number(sanitized[0].timestampMs) || 0) : 0;
     const hasOlderInDb = oldestTs > 0 ? this.store.hasDmMessagesBefore(cleanId, oldestTs) : false;
     const backfillInProgress = this.dmBackfillInFlight.has(cleanId);
     const hasOlder = hasOlderInDb || (!sync.fullySynced && totalCached < DM_MSGS_PER_CONV_MAX);
     return {
       conversationId: cleanId,
-      messages,
+      messages: sanitized,
       totalCached,
       hasOlder,
       backfillInProgress,
@@ -3725,7 +4535,7 @@ export class XBridgeEngine {
   }
 
   async fetchDmMessages(convId, { refresh = false, limit = 120, beforeTs = 0, autoBackfill = true } = {}) {
-    const cleanId = String(convId || '').replace(/^c:/i, '').trim();
+    const cleanId = normalizeXChatConvMeta(convId).id || String(convId || '').replace(/^c:/i, '').trim();
     if (!cleanId) throw new Error('invalid_conv_id');
     const cleanLimit = Math.max(1, Math.min(400, Number(limit) || 120));
     const cleanBefore = Math.max(0, Number(beforeTs) || 0);
@@ -3737,8 +4547,17 @@ export class XBridgeEngine {
     if (cleanBefore > 0) {
       let older = this.store.getDmMessages(cleanId, cleanLimit, cleanBefore);
       if (isEncryptedConv && older.length < Math.min(10, cleanLimit) && this.isXChatUnlocked()) {
-        await this.syncXChatMessagesFromBrowser(cleanId, { loadOlder: true }).catch(() => {});
-        older = this.store.getDmMessages(cleanId, cleanLimit, cleanBefore);
+        this.startXChatMessageBackfill(cleanId, { fullHistory: true, priority: true });
+        // Wait briefly (up to 4s) for background scroll-up to land older messages without risking HTTP timeout
+        const deadline = Date.now() + 4000;
+        while (Date.now() < deadline && this.dmBackfillInFlight.has(cleanId)) {
+          await sleep(350);
+          const probe = this.store.getDmMessages(cleanId, cleanLimit, cleanBefore);
+          if (probe.length > older.length) {
+            older = probe;
+            break;
+          }
+        }
       } else {
         const sync = this.store.getDmSyncState(cleanId);
         if (older.length < Math.min(15, cleanLimit) && !sync.fullySynced && sync.minEntryId) {
@@ -3756,10 +4575,20 @@ export class XBridgeEngine {
     }
 
     // 2. Opening or polling latest messages
-    const cached = this.store.getDmMessages(cleanId, cleanLimit, 0);
+    let cached = this.store.getDmMessages(cleanId, cleanLimit, 0);
+    if (cached.some((m) => String(m.id || '').startsWith('m:') && !m.mediaUrl && !m.sharedTweetPath && isPlaceholderDmMessageText(m.text))) {
+      this.store.cleanupBogusDmMessages();
+      cached = this.store.getDmMessages(cleanId, cleanLimit, 0);
+    }
     const sync = this.store.getDmSyncState(cleanId);
     if (!refresh && cached.length > 0) {
-      if (!isEncryptedConv && autoBackfill && !sync.fullySynced) {
+      if (isEncryptedConv && this.isXChatUnlocked()) {
+        const lastSyncAt = this.xchatLastMsgSyncAt.get(cleanId) || 0;
+        const needMore = !sync.fullySynced || (Date.now() - lastSyncAt > 45 * 1000);
+        if (autoBackfill && needMore) {
+          this.startXChatMessageBackfill(cleanId, { fullHistory: !sync.fullySynced, priority: true });
+        }
+      } else if (!isEncryptedConv && autoBackfill && !sync.fullySynced) {
         if (sync.minEntryId) {
           this.startDmBackfill(cleanId);
         } else {
@@ -3775,13 +4604,31 @@ export class XBridgeEngine {
       return { ...this.buildDmMessagesPayload(cleanId, cached, true), e2eeUnlocked: this.isXChatUnlocked() };
     }
 
-    // 3. For encrypted XChat conversations when unlocked, read decrypted messages directly from persistent Firefox!
+    // 3. For encrypted XChat conversations when unlocked: NEVER block HTTP for 45s!
+    // Kick off priority background full-history scroll backfill and wait briefly for the first fresh batch.
     if (isEncryptedConv && this.isXChatUnlocked()) {
-      const xres = await this.syncXChatMessagesFromBrowser(cleanId, { loadOlder: false }).catch(() => null);
+      const beforeCount = this.store.getDmMessageCount(cleanId);
+      const beforeSyncAt = this.xchatLastMsgSyncAt.get(cleanId) || 0;
+      const backfillPromise = this.startXChatMessageBackfill(cleanId, { fullHistory: true, priority: true });
+      const waitBudgetMs = beforeCount > 0 ? 4500 : 12000;
+      const deadline = Date.now() + waitBudgetMs;
+      let lockedFlag = false;
+      if (backfillPromise) {
+        backfillPromise.then((r) => {
+          if (r && r.locked) lockedFlag = true;
+        }).catch(() => {});
+      }
+      while (Date.now() < deadline && this.dmBackfillInFlight.has(cleanId)) {
+        await sleep(350);
+        const nowCount = this.store.getDmMessageCount(cleanId);
+        const nowSyncAt = this.xchatLastMsgSyncAt.get(cleanId) || 0;
+        if (beforeCount === 0 && nowCount > 0) break;
+        if (beforeCount > 0 && (nowCount > beforeCount || nowSyncAt > beforeSyncAt)) break;
+      }
       const updated = this.store.getDmMessages(cleanId, cleanLimit, 0);
       return {
-        ...this.buildDmMessagesPayload(cleanId, updated, false),
-        locked: Boolean(xres && xres.locked),
+        ...this.buildDmMessagesPayload(cleanId, updated, beforeCount > 0 && updated.length === beforeCount),
+        locked: lockedFlag || !this.isXChatUnlocked(),
         e2eeUnlocked: this.isXChatUnlocked(),
       };
     }
@@ -3847,11 +4694,15 @@ export class XBridgeEngine {
     });
   }
 
-  async sendEncryptedXChatMessage(cleanConv, cleanText) {
+  async sendEncryptedXChatMessage(rawConv, cleanText) {
+    const meta = normalizeXChatConvMeta(rawConv);
+    const cleanConv = meta.id || String(rawConv || '').replace(/^c:/i, '').trim();
     return this.withLock(`xchat:send:${cleanConv}`, async () => {
       const page = await this.ensureSignedInSession();
-      const targetUrl = `${X_ORIGIN}/i/chat/${encodeURIComponent(cleanConv)}`;
-      if (!page.url().includes(`/i/chat/${cleanConv}`)) {
+      const existingConv = this.store.getDmConversation(cleanConv);
+      const routePath = this.resolveXChatRoutePath(cleanConv, existingConv);
+      const targetUrl = `${X_ORIGIN}${routePath}`;
+      if (!page.url().includes(routePath)) {
         await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
         await sleep(2200);
       }
@@ -3891,12 +4742,15 @@ export class XBridgeEngine {
       await sleep(1400);
       await this.persistContextCookies();
       const snap = await this.evalReadInbox(page, '');
-      const existingConv = this.store.getDmConversation(cleanConv);
+      const ownUserId = this.getOwnUserIdFromCookies();
+      const peerId = !existingConv?.isGroup && !meta.isGroup ? extractPeerUserId(cleanConv, ownUserId) : '';
+      const peerUser = peerId ? this.xchatUsersById.get(peerId) : null;
+      const bestPeerAvatar = pickBestAvatar(peerUser?.avatar, existingConv?.avatar, snap?.headerAvatar);
       const msgs = snap && Array.isArray(snap.messages)
-        ? this.convertXChatRowsToMessages(snap.messages, cleanConv, snap.headerAvatar || existingConv?.avatar || '')
+        ? this.convertXChatRowsToMessages(snap.messages, cleanConv, bestPeerAvatar, existingConv || { id: cleanConv, isGroup: meta.isGroup }, peerUser)
         : [];
       if (msgs.length > 0) {
-        this.store.upsertDmMessages(cleanConv, msgs);
+        this.store.replaceXChatDomMessages(cleanConv, msgs);
       }
       const sentMessage = msgs.length > 0 ? msgs[msgs.length - 1] : null;
       return {
@@ -4502,7 +5356,7 @@ export class XBridgeEngine {
     return {
       ok: true,
       service: 'qwitter-bridge',
-      version: '1.6.2',
+      version: '1.6.4',
       accountId: this.accountId,
       domain: String(process.env.BRIDGE_DOMAIN || '').trim(),
       httpsConfigured: Boolean(String(process.env.BRIDGE_DOMAIN || '').trim()),
@@ -4510,7 +5364,7 @@ export class XBridgeEngine {
       nodeRssMb: readLinuxTreeRssMb(),
       dbSizeMb: Number((this.store.getDbSizeBytes() / (1024 * 1024)).toFixed(2)),
       gqlEndpointsCached: gqlCount,
-      browserRunning: Boolean(this.browser && this.page && !this.page.isClosed()),
+      browserRunning: Boolean((this.browser || this.context) && this.page && !this.page.isClosed()),
       browserRestarts: this.browserRestarts,
       busy: this.busy,
       session: {

@@ -34,6 +34,21 @@ import {
   mergeVariablesWithSample,
   profileTabOpName,
 } from '../src/xWebOps.mjs';
+import {
+  cleanDmMessageText,
+  extractPeerUserId,
+  extractXChatEventTimestampMs,
+  formatDmTimestampLabel,
+  isBogusDmTitle,
+  isPlaceholderDmMessageText,
+  mergeXChatChronologicalSlices,
+  normalizeXChatConvMeta,
+  normalizeXChatMessageTime,
+  parseRelativeDmTimeToMs,
+  parseXChatInboxCatalogResponse,
+  pickBestAvatar,
+  splitGarbledXChatTitle,
+} from '../src/dmSanitizer.mjs';
 
 test('BridgeStore persists session, feed posts, notifications, and push config', () => {
   const dir = mkdtempSync(join(tmpdir(), 'qyx-bridge-test-'));
@@ -1238,4 +1253,353 @@ test('v1.6.2: Cloud API OTA staging, syntax gate, dependency guard, atomic swap 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('v1.6.3: XChat DM sanitizer splits garbled titles, normalizes group IDs, ranks avatars & filters placeholders', () => {
+  // Group ID canonicalization (`g<digits>` -> `<digits>`)
+  const grp = normalizeXChatConvMeta('c:g1718466190383956134', '/i/chat/g1718466190383956134');
+  assert.equal(grp.id, '1718466190383956134');
+  assert.equal(grp.isGroup, true);
+  assert.equal(grp.xchatPath, '/i/chat/g1718466190383956134');
+  assert.equal(grp.rawIdWasPrefixedGroup, true);
+
+  const pair = normalizeXChatConvMeta('c:575848481-1233394116', '/i/chat/575848481-1233394116');
+  assert.equal(pair.id, '575848481-1233394116');
+  assert.equal(pair.isGroup, false);
+  assert.equal(extractPeerUserId(pair.id, '1233394116'), '575848481');
+  assert.equal(extractPeerUserId(grp.id, '1233394116'), '');
+
+  // Garbled title recovery
+  const g1 = splitGarbledXChatTitle('AndyT2 天Thank you.  Appreciate the l');
+  assert.equal(g1.wasGarbled, true);
+  assert.equal(g1.name, 'AndyT');
+  assert.equal(g1.time, '2 天');
+  assert.equal(g1.snippet, 'Thank you.  Appreciate the l');
+
+  const g2 = splitGarbledXChatTitle(' One10 周你: 没那么多设备，好恶毒的苹果');
+  assert.equal(g2.wasGarbled, true);
+  assert.equal(g2.name, ' One');
+  assert.equal(g2.time, '10 周');
+  assert.equal(g2.snippet, '你: 没那么多设备，好恶毒的苹果');
+
+  const g3 = splitGarbledXChatTitle('Nolan Reed33 周发送了一张照片');
+  assert.equal(g3.wasGarbled, true);
+  assert.equal(g3.name, 'Nolan Reed');
+  assert.equal(g3.time, '33 周');
+  assert.equal(g3.snippet, '发送了一张照片');
+
+  const g4 = splitGarbledXChatTitle('小川56 周你: 对哈哈😂');
+  assert.equal(g4.wasGarbled, true);
+  assert.equal(g4.name, '小川');
+  assert.equal(g4.time, '56 周');
+  assert.equal(g4.snippet, '你: 对哈哈😂');
+
+  const g5 = splitGarbledXChatTitle('Parallels Support2025/11/14Hello there');
+  assert.equal(g5.wasGarbled, true);
+  assert.equal(g5.name, 'Parallels Support');
+  assert.equal(g5.time, '2025/11/14');
+  assert.equal(g5.snippet, 'Hello there');
+
+  // Clean display names MUST NOT false-positive
+  for (const cleanName of ['天王', 'User2025', 'AndyT3ch', '北京10年老粉', 'GPT-4', '小川']) {
+    const res = splitGarbledXChatTitle(cleanName);
+    assert.equal(res.wasGarbled, false, `Should not mark "${cleanName}" as garbled`);
+    assert.equal(res.name, cleanName);
+  }
+
+  // Chronological relative timestamps
+  const nowMs = Date.UTC(2026, 11, 13, 8, 0, 0);
+  const t2d = parseRelativeDmTimeToMs('2 天', nowMs);
+  const t10w = parseRelativeDmTimeToMs('10 周', nowMs);
+  const t33w = parseRelativeDmTimeToMs('33 周', nowMs);
+  assert.ok(t2d > t10w && t10w > t33w && t33w > 0);
+  assert.ok(/^\d{1,2}\/\d{1,2}$/.test(formatDmTimestampLabel(t2d, nowMs)));
+
+  // Avatar quality ranking: real pbs.twimg.com always beats default_profile_images
+  const defAv = 'https://abs.twimg.com/sticky/default_profile_images/default_profile_normal.png';
+  const realAv = 'https://pbs.twimg.com/profile_images/1866239564781690881/HWN1IyfI_normal.jpg';
+  const grpAv = 'https://pbs.twimg.com/dm_group_img/1718470405894365184/abc.jpg';
+  assert.equal(pickBestAvatar(defAv, realAv), realAv.replace('_normal.', '_bigger.'));
+  assert.equal(pickBestAvatar(defAv, grpAv), grpAv);
+  assert.equal(pickBestAvatar('', defAv), defAv);
+
+  // Bogus titles & placeholder / status-only messages
+  assert.equal(isBogusDmTitle('成员'), true);
+  assert.equal(isBogusDmTitle('大茶園丁'), false);
+  assert.equal(isPlaceholderDmMessageText('正在加载私信'), true);
+  assert.equal(isPlaceholderDmMessageText('已发送'), true);
+  assert.equal(isPlaceholderDmMessageText('已读 07:57'), true);
+  assert.equal(isPlaceholderDmMessageText('此对话已端到端加密'), true);
+  assert.equal(isPlaceholderDmMessageText('今天'), true);
+  assert.equal(isPlaceholderDmMessageText('Hello world'), false);
+  assert.equal(cleanDmMessageText('Hello world\n已发送'), 'Hello world');
+  assert.equal(normalizeXChatMessageTime('4月25日周六，时间 16:15'), '4/25 16:15');
+  assert.equal(normalizeXChatMessageTime('2026年4月25日 星期六，时间 16:15'), '2026/4/25 16:15');
+  assert.equal(normalizeXChatMessageTime('今天 06:56'), '06:56');
+  assert.equal(DEFAULT_X_WEB_OPS.GetUsersByIdsForXChat?.queryId, 'o1KTamQTcmgk9_UloGqojg');
+  assert.equal(
+    classifyApiUrl('https://x.com/i/api/graphql/o1KTamQTcmgk9_UloGqojg/GetUsersByIdsForXChat?variables={}'),
+    'GetUsersByIdsForXChat'
+  );
+});
+
+test('v1.6.3: BridgeStore protects real DM avatars/titles, cleans bogus DOM messages & migrates g<id> groups', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qyx-bridge-dm-heal-'));
+  try {
+    const store = new BridgeStore(dir);
+    const realAv = 'https://pbs.twimg.com/profile_images/123/pic_bigger.jpg';
+    const defAv = 'https://abs.twimg.com/sticky/default_profile_images/default_profile_normal.png';
+    const grpAv = 'https://pbs.twimg.com/dm_group_img/999/group.jpg';
+
+    // 1. Existing real avatar/handle/title must NEVER be downgraded by default placeholder or "成员"
+    store.upsertDmConversations([{
+      id: '575848481-1233394116',
+      title: '大茶園丁',
+      handle: 'kgdugyiy',
+      avatar: realAv,
+      snippet: 'hi',
+      time: '12/12',
+      sortTimestampMs: 1797000000000,
+    }], true);
+    store.upsertDmConversations([{
+      id: '575848481-1233394116',
+      title: '成员',
+      handle: '',
+      avatar: defAv,
+      snippet: '',
+      time: '',
+      sortTimestampMs: 1797000001000,
+    }], true);
+    const after = store.getDmConversation('575848481-1233394116');
+    assert.equal(after.title, '大茶園丁');
+    assert.equal(after.handle, 'kgdugyiy');
+    assert.equal(after.avatar, realAv);
+    assert.equal(after.snippet, 'hi');
+
+    // 2. cleanupBogusDmMessages removes placeholder/read-status `m:*` rows without touching real messages
+    store.upsertDmMessages('17697704-1233394116', [
+      { id: 'm:yq7ljr', text: '正在加载私信', timestampMs: 1000 },
+      { id: 'm:status1', text: '已发送', timestampMs: 2000 },
+      { id: 'm:real1', text: 'Real decrypted message', timestampMs: 3000 },
+      { id: '1880000001', text: 'Numeric REST message', timestampMs: 500 },
+    ]);
+    const cleaned = store.cleanupBogusDmMessages();
+    assert.equal(cleaned, 2);
+    assert.deepEqual(
+      store.getDmMessages('17697704-1233394116', 20, 0).map((m) => m.id),
+      ['1880000001', 'm:real1']
+    );
+
+    // 3. replaceXChatDomMessages replaces `m:*` rows while preserving numeric REST history
+    store.replaceXChatDomMessages('17697704-1233394116', [
+      { id: 'm:fresh1', text: 'Fresh decrypted msg', timestampMs: 4000 },
+    ]);
+    assert.deepEqual(
+      store.getDmMessages('17697704-1233394116', 20, 0).map((m) => m.id),
+      ['1880000001', 'm:fresh1']
+    );
+
+    // 4. migrateDmConversationId moves valid messages and deletes duplicate `g<id>` group row
+    store.upsertDmConversations([
+      { id: '1718466190383956134', title: ' One', avatar: grpAv, isGroup: true, sortTimestampMs: 1000 },
+      { id: 'g1718466190383956134', title: ' One10 周hi', avatar: defAv, sortTimestampMs: 2000 },
+    ], true);
+    store.upsertDmMessages('g1718466190383956134', [
+      { id: 'm:grp1', conversationId: 'g1718466190383956134', text: 'Group encrypted hi', timestampMs: 5000 },
+      { id: 'm:grp_fake', conversationId: 'g1718466190383956134', text: '正在加载私信', timestampMs: 5001 },
+    ]);
+    store.migrateDmConversationId('g1718466190383956134', '1718466190383956134');
+    assert.equal(store.getDmConversation('g1718466190383956134'), null);
+    const migratedMsgs = store.getDmMessages('1718466190383956134', 20, 0);
+    assert.equal(migratedMsgs.length, 1);
+    assert.equal(migratedMsgs[0].id, 'm:grp1');
+    assert.equal(migratedMsgs[0].conversationId, '1718466190383956134');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.6.4: XChat catalog Snowflake parser, chronological scroll-up slice merger & REST hybrid stats', () => {
+  // 1. Snowflake extraction from base64 XChat event envelope
+  const sampleB64 = Buffer.from('\x0b\x00\x01\x00\x00\x00\x132130813684582871040\x0b\x00\x02rest').toString('base64');
+  const sfMs = extractXChatEventTimestampMs(sampleB64);
+  assert.ok(sfMs > 1790000000000 && sfMs < 1810000000000, `Unexpected Snowflake ms: ${sfMs}`);
+
+  // 2. GetInitialXChatPageQuery catalog parsing
+  const catalogJson = JSON.stringify({
+    data: {
+      get_initial_chat_page: {
+        inboxCursor: { cursor_id: '100', graph_snapshot_id: 'snap_1' },
+        items: [
+          {
+            conversation_detail: { __typename: 'XChatDirectConversationDetail', conversation_id: '1233394116:1774035432616960000' },
+            latest_conversation_key_change_events: ['kc1'],
+            latest_notifiable_message_create_event: sampleB64,
+            latest_message_events: [sampleB64],
+            has_more: true,
+            is_deleted_by_viewer: false,
+          },
+          {
+            conversation_detail: { __typename: 'XChatGroupConversationDetail', conversation_id: 'g1718466190383956134' },
+            latest_conversation_key_change_events: ['kc2'],
+            latest_message_events: [sampleB64],
+            has_more: true,
+            is_deleted_by_viewer: false,
+          },
+          {
+            conversation_detail: { __typename: 'XChatDirectConversationDetail', conversation_id: '575848481:1233394116' },
+            latest_conversation_key_change_events: ['kc3'],
+            latest_message_events: [sampleB64],
+            has_more: false,
+            is_deleted_by_viewer: true,
+          },
+        ],
+      },
+    },
+  });
+  const cat = parseXChatInboxCatalogResponse(catalogJson);
+  assert.equal(cat.items.length, 3);
+  assert.equal(cat.items[0].id, '1233394116-1774035432616960000');
+  assert.equal(cat.items[0].hasE2eeKeys, true);
+  assert.equal(cat.items[0].latestMessageMs, sfMs);
+  assert.equal(cat.items[1].id, '1718466190383956134');
+  assert.equal(cat.items[1].isGroup, true);
+  assert.equal(cat.items[1].xchatPath, '/i/chat/g1718466190383956134');
+  assert.equal(cat.items[2].isDeleted, true);
+  assert.equal(cat.nextCursor.cursor_id, '100');
+
+  // 3. Multi-screen virtualized scroll-up merge preserves oldest->newest order & upgrades dates on overlap
+  const sliceBottom = [
+    { id: 'm:3', outgoing: true, text: 'Msg 3', time: '17:00' },
+    { id: 'm:4', outgoing: false, text: 'Msg 4', time: '17:05' },
+  ];
+  const sliceMid = [
+    { id: 'm:1', outgoing: false, text: 'Msg 1', time: '10/27 16:25' },
+    { id: 'm:2', outgoing: true, text: 'Msg 2', time: '10/27 16:59' },
+    // Same Msg 3 now has full date banner visible after scrolling up!
+    { id: 'm:3b', outgoing: true, text: 'Msg 3', time: '10月27日周二，时间 17:00' },
+  ];
+  const sliceTop = [
+    { id: 'm:0', outgoing: false, text: 'Msg 0 oldest', time: '10/26 09:00' },
+    { id: 'm:1b', outgoing: false, text: 'Msg 1', time: '10/27 16:25' },
+    { id: 'm:fake', outgoing: false, text: '正在加载私信', time: '' },
+  ];
+  const merged = mergeXChatChronologicalSlices([sliceBottom, sliceMid, sliceTop]);
+  assert.deepEqual(merged.map((m) => m.text), ['Msg 0 oldest', 'Msg 1', 'Msg 2', 'Msg 3', 'Msg 4']);
+  assert.equal(merged[3].time, '10/27 17:00');
+  assert.equal(DEFAULT_X_WEB_OPS.GetInitialXChatPageQuery?.queryId, '_jHcigOlikd12C1d1JBFdw');
+
+  // 4. BridgeStore.getDmRestMessageStats separates numeric REST history from `m:*` XChat rows
+  const dir = mkdtempSync(join(tmpdir(), 'qyx-bridge-rest-stats-'));
+  try {
+    const store = new BridgeStore(dir);
+    store.upsertDmMessages('1718466190383956134', [
+      { id: '2012195844947357869', text: 'Old REST msg', timestampMs: 1768579848915 },
+      { id: 'm:new1', text: 'New E2EE msg', timestampMs: 1791103039881 },
+    ]);
+    const st = store.getDmRestMessageStats('1718466190383956134');
+    assert.equal(st.restCount, 1);
+    assert.equal(st.maxRestTs, 1768579848915);
+    assert.equal(st.recentTexts.has('Old REST msg'), true);
+    assert.equal(st.recentTexts.has('New E2EE msg'), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.6.4: read-inbox.js executes cleanly on XChat conversation & message DOM without ReferenceError', async () => {
+  const vm = await import('node:vm');
+  const { readFileSync } = await import('node:fs');
+  const script = readFileSync(new URL('../shared/read-inbox.js', import.meta.url), 'utf8');
+
+  const makeEl = (tag, attrs = {}, innerText = '', children = []) => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      localName: tag.toLowerCase(),
+      nodeType: 1,
+      attrs: { ...attrs },
+      innerText,
+      textContent: innerText,
+      children,
+      childElementCount: children.length,
+      parentElement: null,
+      style: {},
+      scrollHeight: 1200,
+      clientHeight: 600,
+      scrollTop: 500,
+      get firstChild() { return children[0] || null; },
+      nextSibling: null,
+      ownerDocument: null,
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); },
+      closest() { return null; },
+      matches(sel) {
+        if (sel.includes('a[href]')) return this.tagName === 'A' && !!this.attrs.href;
+        return false;
+      },
+      getBoundingClientRect() { return { top: 100, bottom: 140, left: 20, right: 260, width: 240, height: 40 }; },
+      getRootNode() { return { getElementById: () => null }; },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (node) => {
+          for (const c of (node.children || [])) {
+            const tid = c.attrs?.['data-testid'] || '';
+            if (
+              (sel.includes('dm-conversation-item-') && tid.startsWith('dm-conversation-item-')) ||
+              (sel.includes('dm-message-list') && tid === 'dm-message-list') ||
+              (sel.includes('dm-message-scroller') && tid === 'dm-message-scroller') ||
+              (sel.includes('message-text') && tid === 'message-text') ||
+              (sel === 'img' && c.tagName === 'IMG') ||
+              (sel.includes('img[src*="emoji"') && c.tagName === 'IMG' && /emoji/i.test(c.attrs?.src || '')) ||
+              (sel === 'a[href]' && c.tagName === 'A' && c.attrs?.href)
+            ) {
+              out.push(c);
+            }
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    for (let i = 0; i < children.length; i++) {
+      children[i].parentElement = el;
+      children[i].nextSibling = children[i + 1] || null;
+    }
+    return el;
+  };
+
+  const defaultImg = makeEl('img', { src: 'https://abs.twimg.com/sticky/default_profile_images/default_profile_normal.png', alt: '成员' });
+  const realImg = makeEl('img', { src: 'https://pbs.twimg.com/profile_images/1866/pic_normal.jpg', alt: 'AndyT' });
+  const convRow = makeEl('div', { 'data-testid': 'dm-conversation-item-1233394116:1774035432616960000' }, 'AndyT\n2 天\nThank you!', [defaultImg, realImg]);
+  const msgPlaceholder = makeEl('div', { 'data-testid': 'dm-message-item-0' }, '正在加载私信');
+  const msgReal = makeEl('div', { 'data-testid': 'dm-message-item-1', 'data-outgoing': 'false' }, 'Hello Andy', [
+    makeEl('div', { 'data-testid': 'message-text' }, 'Hello Andy'),
+  ]);
+  const msgList = makeEl('div', { 'data-testid': 'dm-message-list' }, '', [msgPlaceholder, msgReal]);
+  const body = makeEl('body', {}, '', [convRow, msgList]);
+  const win = {
+    top: null,
+    location: { origin: 'https://x.com', pathname: '/i/chat/1233394116-1774035432616960000' },
+    getComputedStyle: () => ({ direction: 'ltr', flexDirection: 'column' }),
+    URL,
+    console: { info() {}, warn() {} },
+  };
+  win.top = win;
+  const doc = { body, baseURI: 'https://x.com/i/chat/1233394116-1774035432616960000', location: win.location, defaultView: win, querySelector: (s) => body.querySelector(s), querySelectorAll: (s) => body.querySelectorAll(s) };
+  const bindDoc = (el) => { el.ownerDocument = doc; for (const c of el.children) bindDoc(c); };
+  bindDoc(body);
+
+  const res = vm.runInNewContext(`var qyxInboxOpenKey = ''; var qyxNotificationCategory = null; ${script}`, {
+    window: win, document: doc, location: win.location, URL, console: win.console,
+  });
+  assert.ok(res, 'read-inbox.js should return a page snapshot');
+  assert.equal(res.rows.length, 1);
+  assert.equal(res.rows[0].title, 'AndyT');
+  assert.equal(res.rows[0].time, '2 天');
+  assert.equal(res.rows[0].text, 'Thank you!');
+  assert.equal(res.rows[0].avatar, 'https://pbs.twimg.com/profile_images/1866/pic_bigger.jpg');
+  assert.equal(res.messages.length, 1);
+  assert.equal(res.messages[0].text, 'Hello Andy');
 });

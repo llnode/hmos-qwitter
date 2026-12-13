@@ -10,6 +10,7 @@ cp "$ROOT/entry/src/main/ets/core/NotificationsNormalizer.ets" "$DEST/"
 cp "$ROOT/entry/src/main/ets/core/DirectMessageNormalizer.ets" "$DEST/"
 cp "$ROOT/entry/src/main/ets/web/VideoQuality.ets" "$DEST/"
 cp "$ROOT/entry/src/main/resources/rawfile/x-net-hook.js" "$DEST/"
+cp "$ROOT/entry/src/main/resources/rawfile/read-inbox.js" "$DEST/"
 
 # Bundle bridge server source into rawfile so Qwitter's in-app SSH installer & OTA updater work offline
 RAW_BUNDLE="$ROOT/entry/src/main/resources/rawfile/qwitter-bridge.tar.gz"
