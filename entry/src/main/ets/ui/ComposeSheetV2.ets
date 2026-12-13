@@ -299,21 +299,36 @@ export struct ComposeSheetV2 {
         }
         this.uploadProgressText = ui('正在发布…', this.locale);
         const actionKind = isReply ? 'reply' : (isQuote ? 'quote' : 'tweet');
+        const startedAt = Date.now();
+        hilog.warn(0, TAG, 'Bridge compose submit action=%{public}s target=%{public}s len=%{public}d media=%{public}d',
+          actionKind, targetId || '-', text.length, mediaIds.length);
         const res = await this.ctrl.bridge.performAction(actionKind, targetId, text, '', mediaIds, quoteUrl);
         if (!this.alive) return;
         this.uploadProgressText = '';
         this.setSubmittingFlag(false);
-        if (res.ok) {
-          this.onSubmitted(this.replyTarget, text, res.tweetId || '');
+        const confirmedId = (res.tweetId || '').trim();
+        const confirmed = res.ok && /^\d{1,24}$/.test(confirmedId);
+        if (confirmed) {
+          hilog.warn(0, TAG, 'Bridge compose confirmed action=%{public}s tweetId=%{public}s ms=%{public}d',
+            actionKind, confirmedId, Date.now() - startedAt);
+          this.onSubmitted(this.replyTarget, text, confirmedId);
           return;
         }
-        this.errorText = res.detail || ui('经 VPS 发布失败，请重试', this.locale);
+        hilog.warn(0, TAG, 'Bridge compose unconfirmed action=%{public}s ok=%{public}s tweetId=%{public}s detail=%{public}s ms=%{public}d',
+          actionKind, res.ok ? 'true' : 'false', confirmedId || '-', res.detail || '-', Date.now() - startedAt);
+        if (res.ok && !confirmedId) {
+          this.errorText = ui('未收到 X 发帖确认 ID，可能未发布成功，请更新中继服务后重试', this.locale);
+        } else {
+          this.errorText = res.detail || ui('经 VPS 发布失败，请重试', this.locale);
+        }
         this.suggestWebFallback = true;
       } catch (err) {
         if (!this.alive) return;
         this.uploadProgressText = '';
         this.setSubmittingFlag(false);
-        this.errorText = (err as Error)?.message || ui('经 VPS 发布失败，请重试', this.locale);
+        const msg = (err as Error)?.message || '';
+        hilog.warn(0, TAG, 'Bridge compose threw err=%{public}s', msg || String(err));
+        this.errorText = msg || ui('经 VPS 发布失败，请重试', this.locale);
         this.suggestWebFallback = true;
       }
       return;

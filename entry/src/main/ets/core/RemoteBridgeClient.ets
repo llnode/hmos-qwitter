@@ -1,4 +1,5 @@
 import { http } from '@kit.NetworkKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { webview } from '@kit.ArkWeb';
 import { QidSdk } from '@qmart/qid-sdk';
 import {
@@ -1360,14 +1361,28 @@ export class RemoteBridgeClient {
     if (userId) payload['userId'] = userId;
     if (quoteUrl) payload['quoteUrl'] = quoteUrl;
     if (mediaIds && mediaIds.length > 0) payload['mediaIds'] = mediaIds;
-    const data = await this.requestJson(http.RequestMethod.POST, `/api/v1/actions/${encodeURIComponent(action)}`, payload, undefined, undefined, 25000);
-    return {
-      ok: getBool(data, 'ok'),
-      tweetId: getStr(data, 'tweetId'),
-      userId: getStr(data, 'userId'),
-      handle: getStr(data, 'handle'),
-      detail: getStr(data, 'detail')
-    };
+    const isComposeAction = action === 'tweet' || action === 'reply' || action === 'quote';
+    const timeoutMs = isComposeAction ? 55000 : 25000;
+    const startedAt = Date.now();
+    try {
+      const data = await this.requestJson(http.RequestMethod.POST, `/api/v1/actions/${encodeURIComponent(action)}`, payload, undefined, undefined, timeoutMs);
+      const res: BridgeActionResult = {
+        ok: getBool(data, 'ok'),
+        tweetId: getStr(data, 'tweetId'),
+        userId: getStr(data, 'userId'),
+        handle: getStr(data, 'handle'),
+        detail: getStr(data, 'detail')
+      };
+      if (isComposeAction || !res.ok) {
+        hilog.warn(0, 'QyxBridge', 'performAction action=%{public}s target=%{public}s ok=%{public}s tweetId=%{public}s detail=%{public}s ms=%{public}d',
+          action, tweetId || '-', res.ok ? 'true' : 'false', res.tweetId || '-', res.detail || '-', Date.now() - startedAt);
+      }
+      return res;
+    } catch (err) {
+      hilog.warn(0, 'QyxBridge', 'performAction error action=%{public}s target=%{public}s ms=%{public}d err=%{public}s',
+        action, tweetId || '-', Date.now() - startedAt, (err as Error)?.message || String(err));
+      throw err as Error;
+    }
   }
 
   async uploadMedia(dataBase64: string, mimeType: string, mediaCategory: string = ''): Promise<BridgeMediaUploadResult> {

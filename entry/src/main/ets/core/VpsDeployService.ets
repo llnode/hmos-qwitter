@@ -3,7 +3,7 @@ import { http } from '@kit.NetworkKit';
 import qwitterSsh, { SshExecResult, SshTestResult } from 'libqwitter_ssh.so';
 
 // Must strictly match BRIDGE_VERSION in qwitter-cloud/src/server.mjs & src/xEngine.mjs (verified by unit tests)
-export const BUNDLED_BRIDGE_API_VERSION: string = '1.6.9';
+export const BUNDLED_BRIDGE_API_VERSION: string = '1.6.10';
 
 export const VPS_INSTALLER_ROUTE: string = '/qwitter/vps-installer';
 export const VPS_UPGRADE_DOMAIN_ROUTE: string = '/qwitter/vps-upgrade-domain';
