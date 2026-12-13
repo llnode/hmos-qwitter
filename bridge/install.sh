@@ -356,7 +356,7 @@ cat <<EOF
 ==========================================================
   Cloudflare 提示：
   - 支持直接解析到 VPS IP（灰云），也支持开启代理保护（橙云）。
-  - 开启橙云时建议在 Cloudflare「SSL/TLS」选择「完全（Full）」或「完全（严格）」。
+  - Cloudflare「SSL/TLS」保持「自动（Automatic）」「灵活（Flexible）」或「完全（Full）」均可直接兼容，无需改为严格模式，不影响同域名其他业务。
   - 后续若需从 IP 模式升级为域名 HTTPS，运行：
       sudo bash ${INSTALL_DIR}/install.sh --domain your-domain.com --upgrade-domain
 ==========================================================
