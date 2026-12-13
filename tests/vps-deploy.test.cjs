@@ -132,3 +132,25 @@ test('compareSemver, isBridgeApiUpgradeAvailable, SSH credentials check & upgrad
     assert.equal(vd.BUNDLED_BRIDGE_API_VERSION, cloudServerVer);
   }
 });
+
+test('in-app deploy hardening: rolling tail SSH buffer, streaming result fallback, Alpine & sudo guards', () => {
+  const sshSrc = readFileSync(join(__dirname, '..', 'entry/src/main/cpp/ssh_client.cpp'), 'utf8');
+  assert.ok(sshSrc.includes('appendRollingTail'), 'ssh_client.cpp must retain rolling tail so QWITTER_INSTALL_RESULT= is never truncated');
+  assert.ok(sshSrc.includes('kMaxStdoutTailBytes = 512 * 1024'));
+  assert.ok(sshSrc.includes('time(nullptr) + 900'));
+
+  const vpsSrc = readFileSync(join(__dirname, '..', 'entry/src/main/ets/core/VpsDeployService.ets'), 'utf8');
+  assert.ok(vpsSrc.includes('streamedResultLine'), 'deployBridgeViaSsh/upgradeBridgeServiceViaSsh must also capture streamed QWITTER_INSTALL_RESULT=');
+  assert.ok(vpsSrc.includes('/tmp/qwitter-bridge-${Date.now()}.tar.gz'));
+
+  const cmd = vd.buildRemoteDeployCommand('relay.example.com', false, '/tmp/qwitter-bridge-123.tar.gz');
+  assert.ok(cmd.includes('apk add --no-cache bash'));
+  assert.ok(cmd.includes('sudo -n true'));
+
+  // >300 KB noisy stdout preceding final result line must parse cleanly
+  const noisyPrefix = ('#12 installing packages...\n').repeat(13000);
+  const res = vd.parseInstallerResultLine(
+    noisyPrefix + 'QWITTER_INSTALL_RESULT={"ok":true,"url":"https://relay.example.com","token":"qwb_abcdef0123456789abcdef0123456789","domain":"relay.example.com","https":true,"httpsVerified":true,"ip":"203.0.113.10","port":8787,"version":"1.6.8"}\n'
+  );
+  assert.ok(res && res.ok && res.version === '1.6.8');
+});

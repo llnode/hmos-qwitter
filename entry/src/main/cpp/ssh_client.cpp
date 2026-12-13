@@ -453,12 +453,25 @@ void ExecuteExecJob(napi_env /*env*/, void* data) {
     return;
   }
 
+  constexpr size_t kMaxStdoutTailBytes = 512 * 1024;
+  constexpr size_t kMaxStderrTailBytes = 256 * 1024;
+  auto appendRollingTail = [](std::string& dst, const char* chunk, size_t len, size_t maxBytes) {
+    if (len >= maxBytes) {
+      dst.assign(chunk + (len - maxBytes), maxBytes);
+      return;
+    }
+    if (dst.size() + len > maxBytes) {
+      dst.erase(0, (dst.size() + len) - maxBytes);
+    }
+    dst.append(chunk, len);
+  };
+
   // Non-blocking read loop for real-time stdout & stderr streaming with keepalive
   libssh2_session_set_blocking(session, 0);
   std::string outPending;
   std::string errPending;
   char buf[4096];
-  const time_t deadline = time(nullptr) + 600; // 10 min cap for Docker & Playwright image build
+  const time_t deadline = time(nullptr) + 900; // 15 min cap for fresh Docker & Playwright image build
   int keepaliveTicks = 0;
 
   while (time(nullptr) < deadline) {
@@ -468,9 +481,7 @@ void ExecuteExecJob(napi_env /*env*/, void* data) {
       ssize_t n = libssh2_channel_read(channel, buf, sizeof(buf));
       if (n > 0) {
         madeProgress = true;
-        if (job->stdoutBuf.size() < 256 * 1024) {
-          job->stdoutBuf.append(buf, static_cast<size_t>(n));
-        }
+        appendRollingTail(job->stdoutBuf, buf, static_cast<size_t>(n), kMaxStdoutTailBytes);
         FlushLines(job, outPending, buf, static_cast<size_t>(n));
       } else if (n == LIBSSH2_ERROR_EAGAIN) {
         break;
@@ -483,9 +494,7 @@ void ExecuteExecJob(napi_env /*env*/, void* data) {
       ssize_t n = libssh2_channel_read_stderr(channel, buf, sizeof(buf));
       if (n > 0) {
         madeProgress = true;
-        if (job->stderrBuf.size() < 128 * 1024) {
-          job->stderrBuf.append(buf, static_cast<size_t>(n));
-        }
+        appendRollingTail(job->stderrBuf, buf, static_cast<size_t>(n), kMaxStderrTailBytes);
         FlushLines(job, errPending, buf, static_cast<size_t>(n));
       } else if (n == LIBSSH2_ERROR_EAGAIN) {
         break;

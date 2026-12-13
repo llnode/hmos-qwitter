@@ -167,7 +167,7 @@ export function buildRemoteDeployCommand(
     args.push('--upgrade-domain');
   }
   const argStr = args.join(' ');
-  return `set -e; TMPD=$(mktemp -d); trap 'rm -rf "$TMPD" ${safeBundle}' EXIT; (tar -xzf ${safeBundle} -C "$TMPD" ./install.sh 2>/dev/null || tar -xzf ${safeBundle} -C "$TMPD" install.sh); chmod +x "$TMPD/install.sh"; if [ "$(id -u)" -eq 0 ]; then bash "$TMPD/install.sh" ${argStr}; else sudo bash "$TMPD/install.sh" ${argStr}; fi`;
+  return `set -e; TMPD=$(mktemp -d); trap 'rm -rf "$TMPD" ${safeBundle}' EXIT; (tar -xzf ${safeBundle} -C "$TMPD" ./install.sh 2>/dev/null || tar -xzf ${safeBundle} -C "$TMPD" install.sh); chmod +x "$TMPD/install.sh"; if [ "$(id -u)" -eq 0 ]; then command -v bash >/dev/null 2>&1 || (command -v apk >/dev/null 2>&1 && apk add --no-cache bash); bash "$TMPD/install.sh" ${argStr}; elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then command -v bash >/dev/null 2>&1 || (command -v apk >/dev/null 2>&1 && sudo apk add --no-cache bash); sudo bash "$TMPD/install.sh" ${argStr}; else echo "[qwitter-installer][ERROR] 非 root 用户需要免密 sudo 权限，请改用 root 账号登录 SSH 或配置 NOPASSWD sudo。" >&2; exit 1; fi`;
 }
 
 function summarizeSshError(execRes: SshExecResult, fallback: string): string {
@@ -342,8 +342,9 @@ export async function deployBridgeViaSsh(
     };
   }
 
-  const remoteBundle = '/tmp/qwitter-bridge.tar.gz';
+  const remoteBundle = `/tmp/qwitter-bridge-${Date.now()}.tar.gz`;
   const cmd = buildRemoteDeployCommand(cleanDomain, upgradeDomain, remoteBundle, false);
+  let streamedResultLine = '';
   const execRes: SshExecResult = await qwitterSsh.uploadAndExec(
     parsed.host,
     parsed.port,
@@ -352,10 +353,15 @@ export async function deployBridgeViaSsh(
     remoteBundle,
     bundleBytes,
     cmd,
-    onLog
+    (line: string) => {
+      if (line && line.includes('QWITTER_INSTALL_RESULT=')) {
+        streamedResultLine = line;
+      }
+      if (onLog) onLog(line);
+    }
   );
 
-  const parsedOut = parseInstallerResultLine(execRes.stdout);
+  const parsedOut = parseInstallerResultLine(execRes.stdout) || parseInstallerResultLine(streamedResultLine);
   if (parsedOut && parsedOut.ok && parsedOut.token) {
     // Fallback URL construction if public IP detection failed on isolated VPS
     const finalUrl = parsedOut.url && !parsedOut.url.includes('127.0.0.1')
@@ -404,8 +410,9 @@ export async function upgradeBridgeServiceViaSsh(
     };
   }
 
-  const remoteBundle = '/tmp/qwitter-bridge.tar.gz';
+  const remoteBundle = `/tmp/qwitter-bridge-upg-${Date.now()}.tar.gz`;
   const cmd = buildRemoteDeployCommand('', false, remoteBundle, true);
+  let streamedResultLine = '';
   const execRes: SshExecResult = await qwitterSsh.uploadAndExec(
     parsed.host,
     parsed.port,
@@ -414,10 +421,15 @@ export async function upgradeBridgeServiceViaSsh(
     remoteBundle,
     bundleBytes,
     cmd,
-    onLog
+    (line: string) => {
+      if (line && line.includes('QWITTER_INSTALL_RESULT=')) {
+        streamedResultLine = line;
+      }
+      if (onLog) onLog(line);
+    }
   );
 
-  const parsedOut = parseInstallerResultLine(execRes.stdout);
+  const parsedOut = parseInstallerResultLine(execRes.stdout) || parseInstallerResultLine(streamedResultLine);
   if (parsedOut && parsedOut.ok) {
     if (!parsedOut.version) parsedOut.version = BUNDLED_BRIDGE_API_VERSION;
     return parsedOut;
