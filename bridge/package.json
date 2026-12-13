@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Self-hosted personal X relay and push bridge for Qwitter HarmonyOS",
   "scripts": {
-    "start": "node src/server.mjs",
+    "start": "node src/bootstrap.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {

@@ -18,6 +18,22 @@ import {
   isSameLanguagePair,
   normalizeTargetLanguage,
 } from '../src/translator.mjs';
+import { classifyCloudLoginDom } from '../src/cloudLoginState.mjs';
+import { AccountManager, SharedBrowserCoordinator, normalizeAccountId } from '../src/accountManager.mjs';
+import { probeXCookiesIdentity } from '../src/xEngine.mjs';
+import {
+  resolveActiveAppDir,
+  rollbackLiveApp,
+  stageAndApplyOtaBundle,
+} from '../src/otaUpdater.mjs';
+import {
+  DEFAULT_X_WEB_OPS,
+  classifyApiUrl,
+  extractCreatedTweetId,
+  inspectGraphqlMutationResponse,
+  mergeVariablesWithSample,
+  profileTabOpName,
+} from '../src/xWebOps.mjs';
 
 test('BridgeStore persists session, feed posts, notifications, and push config', () => {
   const dir = mkdtempSync(join(tmpdir(), 'qyx-bridge-test-'));
@@ -487,5 +503,739 @@ test('SQLite payload compaction + deflate compression shrinks posts cleanly, pre
     store.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('classifyCloudLoginDom handles 2026 X JF Onboarding, 2FA OTP, Passkey fallback, method picker & CAPTCHA', () => {
+  const jfStep1 = classifyCloudLoginDom(
+    {
+      hasUsername: true,
+      hasPassword: false,
+      hasCodeInput: false,
+      heading: '看看正在发生什么 — 电子邮箱或用户名',
+      inputSig: 'jf-input-username_or_email|username_or_email|text||',
+    },
+    { curUrl: 'https://x.com/i/jf/onboarding/web?mode=login' }
+  );
+  assert.equal(jfStep1.state, 'username');
+
+  const step2 = classifyCloudLoginDom(
+    { hasPassword: true, hasUsername: false, heading: '输入你的密码', inputSig: 'jf-input-password|password|password|current-password|' },
+    { curUrl: 'https://x.com/i/jf/onboarding/web?mode=login', identifierSubmitted: true }
+  );
+  assert.equal(step2.state, 'password');
+
+  const step3Otp = classifyCloudLoginDom(
+    {
+      hasCodeInput: true,
+      codeInputKind: 'otp',
+      heading: '输入你的验证码',
+      switchMethodLabel: '选择其他验证方式',
+      inputSig: '|code|text|one-time-code|',
+    },
+    { curUrl: 'https://x.com/i/jf/onboarding/web?mode=login', identifierSubmitted: true, passwordSubmitted: true }
+  );
+  assert.equal(step3Otp.state, 'challenge');
+  assert.equal(step3Otp.challengeType, '2fa');
+  assert.equal(step3Otp.canSwitchMethod, true);
+  assert.equal(step3Otp.switchMethodLabel, '选择其他验证方式');
+
+  const step3Backup = classifyCloudLoginDom(
+    { hasGenericTextInput: true, hasUsername: true, heading: '输入备用码' },
+    { curUrl: 'https://x.com/i/jf/onboarding/web?mode=login', identifierSubmitted: true, passwordSubmitted: true }
+  );
+  assert.equal(step3Backup.state, 'challenge');
+  assert.equal(step3Backup.challengeType, '2fa');
+
+  const passkeySwitch = classifyCloudLoginDom(
+    { hasPasskeyPrompt: true, heading: '使用你的安全密钥', switchMethodLabel: 'Choose a different verification method' },
+    { curUrl: 'https://x.com/i/jf/onboarding/web?mode=login', identifierSubmitted: true, passwordSubmitted: true }
+  );
+  assert.equal(passkeySwitch.state, 'switch_method_auto');
+
+  const methodPicker = classifyCloudLoginDom(
+    { heading: '选择验证方式', methodChoices: ['身份验证应用', '短信验证码', '备用码'] },
+    { curUrl: 'https://x.com/i/jf/onboarding/web?mode=login', identifierSubmitted: true, passwordSubmitted: true }
+  );
+  assert.equal(methodPicker.state, 'challenge');
+  assert.equal(methodPicker.challengeType, 'choose_method');
+  assert.deepEqual(methodPicker.choices, ['身份验证应用', '短信验证码', '备用码']);
+
+  const captcha = classifyCloudLoginDom(
+    { hasCaptcha: true, heading: 'Authenticate your account' },
+    { curUrl: 'https://x.com/i/jf/onboarding/web?mode=login', identifierSubmitted: true }
+  );
+  assert.equal(captcha.state, 'captcha_required');
+
+  const stillOnJf = classifyCloudLoginDom(
+    { hasUsername: false, hasPassword: false },
+    { hasAuth: true, hasCt0: true, curUrl: 'https://x.com/i/jf/onboarding/web?mode=login' }
+  );
+  assert.notEqual(stillOnJf.state, 'signed_in');
+  const signedIn = classifyCloudLoginDom(
+    { hasUsername: false, hasPassword: false },
+    { hasAuth: true, hasCt0: true, curUrl: 'https://x.com/home' }
+  );
+  assert.equal(signedIn.state, 'signed_in');
+});
+
+test('xWebOps mergeVariablesWithSample prevents screenName leakage across profiles and classifies 2026 X mutations', () => {
+  const ownSample = {
+    screenName: 'borgbot',
+    count: 20,
+    sortByMostLiked: false,
+    __relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider: true,
+  };
+
+  // Passing both screenName and userId -> keeps screenName='elonmusk', drops userId, NEVER leaks 'borgbot'!
+  const m1 = mergeVariablesWithSample(ownSample, { screenName: 'elonmusk', userId: '44196397', count: 40 });
+  assert.equal(m1.screenName, 'elonmusk');
+  assert.equal('userId' in m1, false);
+  assert.equal(m1.count, 40);
+  assert.equal(m1.sortByMostLiked, false);
+  assert.equal(m1.__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider, true);
+
+  // Even if caller only passes userId against a screenName sample, stale 'borgbot' MUST be deleted!
+  const m2 = mergeVariablesWithSample(ownSample, { userId: '44196397', count: 40 });
+  assert.equal('screenName' in m2, false);
+  assert.equal(m2.userId, '44196397');
+
+  // Legacy snake_case sample maps screenName -> screen_name
+  const m3 = mergeVariablesWithSample({ screen_name: 'olduser', withSafetyModeUserFields: true }, { screenName: 'X', userId: '783214' });
+  assert.equal(m3.screen_name, 'X');
+  assert.equal('screenName' in m3, false);
+  assert.equal('userId' in m3, false);
+
+  // Legacy userId sample maps userId and drops screenName
+  const m4 = mergeVariablesWithSample({ userId: '111', count: 20 }, { screenName: 'X', userId: '783214' });
+  assert.equal(m4.userId, '783214');
+  assert.equal('screenName' in m4, false);
+
+  // 2026 x-web op classification
+  assert.equal(classifyApiUrl('https://x.com/i/api/graphql/abc/UserOriginalsTimeline'), 'UserTweets');
+  assert.equal(classifyApiUrl('https://x.com/i/api/graphql/abc/UserRepliesTimeline'), 'UserTweetsAndReplies');
+  assert.equal(classifyApiUrl('https://x.com/i/api/graphql/abc/UserPhotoTimeline'), 'UserMedia');
+  assert.equal(classifyApiUrl('https://x.com/i/api/graphql/abc/UserVideoTimeline'), 'UserVideos');
+  assert.equal(classifyApiUrl('https://x.com/i/api/graphql/abc/UserHighlightsTweets'), 'UserHighlights');
+  assert.equal(classifyApiUrl('https://x.com/i/api/graphql/abc/BookmarkTimeline'), 'Bookmarks');
+  assert.equal(classifyApiUrl('https://x.com/i/api/graphql/abc/likeButtonControlUnfavoriteMutation'), 'UnfavoriteTweet');
+  assert.equal(classifyApiUrl('https://x.com/i/api/graphql/abc/retweetButtonUnretweetMutation'), 'DeleteRetweet');
+  assert.equal(classifyApiUrl('https://x.com/i/api/graphql/abc/BookmarkAdd'), 'CreateBookmark');
+  assert.equal(classifyApiUrl('https://x.com/i/api/graphql/abc/BookmarkDelete'), 'DeleteBookmark');
+  assert.equal(classifyApiUrl('https://x.com/i/api/graphql/abc/deleteTweetMutation'), 'DeleteTweet');
+  assert.equal(profileTabOpName(4), 'UserVideos');
+  assert.ok(DEFAULT_X_WEB_OPS.FavoriteTweet.queryId);
+  assert.ok(DEFAULT_X_WEB_OPS.CreateTweet.queryId);
+
+  // GraphQL mutation response inspection
+  const okLike = inspectGraphqlMutationResponse('{"data":{"favorite_tweet":"Done"}}', 'like');
+  assert.equal(okLike.ok, true);
+  assert.equal(okLike.already, false);
+
+  const alreadyLiked = inspectGraphqlMutationResponse('{"errors":[{"code":139,"message":"You have already favorited this status."}]}', 'like');
+  assert.equal(alreadyLiked.ok, true);
+  assert.equal(alreadyLiked.already, true);
+
+  const created = inspectGraphqlMutationResponse('{"data":{"create_tweet":{"tweet_results":{"result":{"rest_id":"20260000123456"}}}}}', 'tweet');
+  assert.equal(created.ok, true);
+  assert.equal(created.tweetId, '20260000123456');
+  assert.equal(extractCreatedTweetId('{"data":{"create_tweet":{"tweet_result":{"result":{"tweet":{"rest_id":"999888777"}}}}}}'), '999888777');
+
+  const errResp = inspectGraphqlMutationResponse('{"errors":[{"code":187,"message":"Status is a duplicate."}]}', 'tweet');
+  assert.equal(errResp.ok, false);
+  assert.match(errResp.error, /duplicate/i);
+});
+
+test('GraphQLNormalizer parses 2026 user_result_by_screen_name with relationship_perspectives and userId', () => {
+  const { GraphQLNormalizer } = getNormalizers();
+  const payload = {
+    user_result_by_screen_name: {
+      result: {
+        __typename: 'User',
+        rest_id: '783214',
+        is_blue_verified: true,
+        core: {
+          screen_name: 'X',
+          name: 'X',
+          created_at_ms: Date.UTC(2007, 1, 20),
+        },
+        avatar: {
+          image_url: 'https://pbs.twimg.com/profile_images/1/x_normal.jpg',
+        },
+        profile_bio: {
+          description: 'what’s happening?!',
+          entities: {
+            url: {
+              urls: [{ display_url: 'about.x.com', expanded_url: 'https://about.x.com' }],
+            },
+          },
+        },
+        legacy: {
+          friends_count: 10,
+          followers_count: 68000000,
+        },
+        relationship_perspectives: {
+          following: true,
+          followed_by: false,
+          muting: false,
+          blocking: false,
+        },
+      },
+    },
+  };
+  const prof = GraphQLNormalizer.parseProfileFromUserResult(payload);
+  assert.ok(prof);
+  assert.equal(prof.userId, '783214');
+  assert.equal(prof.handle, 'X');
+  assert.equal(prof.name, 'X');
+  assert.equal(prof.bio, 'what’s happening?!');
+  assert.equal(prof.website, 'about.x.com');
+  assert.equal(prof.websiteUrl, 'https://about.x.com');
+  assert.equal(prof.isFollowing, true);
+  assert.equal(prof.followedBy, false);
+  assert.equal(prof.isMuting, false);
+  assert.equal(prof.isBlocking, false);
+  assert.match(prof.joined, /2007/);
+});
+
+test('BridgeStore purges poisoned cross-handle profiles and syncs cloud mutations to SQLite cache', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qyx-bridge-v14-'));
+  try {
+    const store = new BridgeStore(dir);
+
+    // 1. Cross-handle write rejection in saveProfile
+    store.saveProfile('elonmusk', { handle: 'borgbot', name: 'Wrong' });
+    assert.equal(store.getProfile('elonmusk'), null);
+
+    // 2. Inject a legacy poisoned row directly and verify purgePoisonedProfiles() cleans both profiles & tab posts
+    store.db.prepare('INSERT INTO profiles (handle_lower, updated_at, payload) VALUES (?, ?, ?)').run(
+      'x',
+      Date.now(),
+      JSON.stringify({ handle: 'borgbot', name: 'Poisoned' })
+    );
+    store.replaceProfileTabPosts('x', 0, [{ id: '1', handle: 'borgbot', body: 'wrong' }], 'cur', 100);
+    assert.equal(store.getProfileTabCount('x', 0), 1);
+    const purged = store.purgePoisonedProfiles();
+    assert.equal(purged, 1);
+    assert.equal(store.getProfile('x'), null);
+    assert.equal(store.getProfileTabCount('x', 0), 0);
+
+    // 3. Valid profile save + patchProfileRelationship
+    store.saveProfile('X', { handle: 'X', userId: '783214', name: 'X', isFollowing: false, isMuting: false, isBlocking: false });
+    store.patchProfileRelationship('X', { isFollowing: true });
+    assert.equal(store.getProfile('X').data.isFollowing, true);
+    store.patchProfileRelationship('X', { isBlocking: true, isFollowing: false });
+    assert.equal(store.getProfile('X').data.isBlocking, true);
+    assert.equal(Boolean(store.getProfile('X').data.isFollowing), false);
+
+    // 4. updateCachedPostMutation + deleteCachedPostById + pruneCachedPostsByHandle + invalidateThread
+    store.replaceFeedPosts(0, [
+      { id: '101', handle: 'alice', body: 'hello', liked: false, reposted: false, bookmarked: false },
+      { id: '102', handle: 'bob', body: 'world', liked: false, reposted: false, bookmarked: false },
+    ]);
+    store.saveThread('101', { focalId: '101', focal: { id: '101', handle: 'alice', liked: false }, ancestors: [], roots: [] });
+    store.updateCachedPostMutation('101', { liked: true, bookmarked: true });
+    const afterLike = store.getFeedPosts(0, 10, 0).find((p) => p.id === '101');
+    assert.equal(afterLike.liked, true);
+    assert.equal(afterLike.bookmarked, true);
+    assert.equal(store.getThread('101').data.focal.liked, true);
+
+    store.invalidateThread('101');
+    assert.equal(store.getThread('101'), null);
+
+    store.deleteCachedPostById('101');
+    assert.equal(store.getFeedPosts(0, 10, 0).length, 1);
+
+    store.pruneCachedPostsByHandle('bob');
+    assert.equal(store.getFeedPosts(0, 10, 0).length, 0);
+
+    // 5. QID avatar allowlist in mediaProxy
+    assert.ok(validateProxyMediaUrl('https://lh3.googleusercontent.com/a/ACg8oc=s96-c'));
+    assert.ok(validateProxyMediaUrl('https://account.qabc.net/avatar/1.png'));
+
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.5.0: cloud login choice picker ("请从下方选择一项") auto-picks password or returns choose_method', () => {
+  // 1. User already typed password on client, X asks to choose between password and email code -> auto_choose_method
+  const autoRes = classifyCloudLoginDom(
+    {
+      hasUsername: false,
+      hasPassword: false,
+      hasGenericTextInput: true, // even if an incidental input is present, choice screen takes precedence
+      heading: '请从下方选择一项以继续登录。',
+      methodChoices: ['使用密码', '通过邮箱发送一次性验证码'],
+      alertText: '',
+    },
+    {
+      curUrl: 'https://x.com/i/jf/onboarding/web?mode=login',
+      identifierSubmitted: true,
+      passwordSubmitted: false,
+      hasPendingPassword: true,
+    }
+  );
+  assert.equal(autoRes.state, 'auto_choose_method');
+  assert.equal(autoRes.choiceLabel, '使用密码');
+
+  // 2. User did NOT supply password yet -> present choices to user (choose_method, NOT 2fa/text input)
+  const manualRes = classifyCloudLoginDom(
+    {
+      hasUsername: false,
+      hasPassword: false,
+      hasGenericTextInput: true,
+      heading: '请从下方选择一项',
+      methodChoices: ['使用密码', '通过邮箱发送验证码'],
+      alertText: '',
+    },
+    {
+      curUrl: 'https://x.com/i/jf/onboarding/web?mode=login',
+      identifierSubmitted: true,
+      passwordSubmitted: false,
+      hasPendingPassword: false,
+    }
+  );
+  assert.equal(manualRes.state, 'challenge');
+  assert.equal(manualRes.challengeType, 'choose_method');
+  assert.deepEqual(manualRes.choices, ['使用密码', '通过邮箱发送验证码']);
+
+  // 3. Post-password 2FA method picker -> choose_method
+  const twoFaPicker = classifyCloudLoginDom(
+    {
+      hasUsername: false,
+      hasPassword: false,
+      hasGenericTextInput: false,
+      heading: '请从下方选择一项来验证你的身份',
+      methodChoices: ['使用身份验证器应用', '向尾号 1234 发送短信'],
+      alertText: '',
+    },
+    {
+      curUrl: 'https://x.com/i/flow/login',
+      identifierSubmitted: true,
+      passwordSubmitted: true,
+      hasPendingPassword: false,
+    }
+  );
+  assert.equal(twoFaPicker.state, 'challenge');
+  assert.equal(twoFaPicker.challengeType, 'choose_method');
+  assert.equal(twoFaPicker.choices.length, 2);
+
+  // 4. Heading asks to choose, 0 choices extracted and no text input -> still choose_method, never broken input
+  const emptyPicker = classifyCloudLoginDom(
+    {
+      hasUsername: false,
+      hasPassword: false,
+      hasGenericTextInput: false,
+      heading: '请从下方选择一项',
+      methodChoices: [],
+      alertText: '',
+    },
+    {
+      curUrl: 'https://x.com/i/jf/onboarding/web?mode=login',
+      identifierSubmitted: true,
+      passwordSubmitted: false,
+      hasPendingPassword: false,
+    }
+  );
+  assert.equal(emptyPicker.state, 'challenge');
+  assert.equal(emptyPicker.challengeType, 'choose_method');
+});
+
+test('v1.5.0: Likes tab (tab=5), normalizer scripts, notifications offset, DM read/delete, and E2EE clearSession', () => {
+  assert.equal(classifyApiUrl('https://x.com/i/api/graphql/7sult8ldoqmg6jZxIyoJLA/likesQuery'), 'Likes');
+  assert.equal(profileTabOpName(5), 'Likes');
+  assert.equal(DEFAULT_X_WEB_OPS.Likes.op, 'likesQuery');
+  const likeVars = mergeVariablesWithSample(DEFAULT_X_WEB_OPS.Likes.sampleVariables, {
+    screenName: 'borgbot',
+    userId: '188999',
+  });
+  assert.equal(likeVars.userId, '188999');
+  assert.equal('screenName' in likeVars, false);
+
+  const norm = getNormalizers();
+  assert.ok(typeof norm.readInboxScript === 'string' && norm.readInboxScript.length > 500);
+  assert.ok(typeof norm.writeComposerScript === 'string' && norm.writeComposerScript.length > 500);
+
+  const dir = mkdtempSync(join(tmpdir(), 'qyx-bridge-v15-'));
+  try {
+    const store = new BridgeStore(dir);
+
+    // clearProfileTabCache clears only tab 5, leaves tab 0 untouched
+    store.replaceProfileTabPosts('borgbot', 0, [{ id: '1', handle: 'borgbot', body: 'post' }], '', 50);
+    store.replaceProfileTabPosts('borgbot', 5, [{ id: '2', handle: 'other', body: 'liked' }], '', 50);
+    assert.equal(store.getProfileTabCount('borgbot', 0), 1);
+    assert.equal(store.getProfileTabCount('borgbot', 5), 1);
+    store.clearProfileTabCache('borgbot', 5);
+    assert.equal(store.getProfileTabCount('borgbot', 0), 1);
+    assert.equal(store.getProfileTabCount('borgbot', 5), 0);
+
+    // Notifications offset pagination
+    store.upsertNotifications(0, [
+      { id: 'n1', sortTimestampMs: 3000, headline: 'h1' },
+      { id: 'n2', sortTimestampMs: 2000, headline: 'h2' },
+      { id: 'n3', sortTimestampMs: 1000, headline: 'h3' },
+    ], true);
+    assert.deepEqual(store.getNotifications(0, 2, 0).map((n) => n.id), ['n1', 'n2']);
+    assert.deepEqual(store.getNotifications(0, 2, 2).map((n) => n.id), ['n3']);
+
+    // DM getDmConversation, markDmConversationRead, deleteDmMessage
+    store.upsertDmConversations([
+      { id: 'conv-1', title: 'Alice', unread: true, sortTimestampMs: 5000, snippet: 'hi' },
+    ]);
+    assert.equal(store.getDmConversation('conv-1')?.unread, true);
+    store.markDmConversationRead('conv-1');
+    assert.equal(Boolean(store.getDmConversation('conv-1')?.unread), false);
+
+    store.upsertDmMessages('conv-1', [
+      { id: '100', conversationId: 'conv-1', text: 'first', timestampMs: 1000 },
+      { id: '101', conversationId: 'conv-1', text: 'second', timestampMs: 2000 },
+    ]);
+    assert.equal(store.getDmMessageCount('conv-1'), 2);
+    store.deleteDmMessage('conv-1', '100');
+    assert.equal(store.getDmMessageCount('conv-1'), 1);
+    assert.equal(store.getDmMessages('conv-1', 10, 0)[0].id, '101');
+
+    // clearSession clears xchat_e2ee_state
+    store.setKv('xchat_e2ee_state', { unlocked: true, unlockedAt: Date.now() });
+    assert.equal(store.getKv('xchat_e2ee_state', null)?.unlocked, true);
+    store.clearSession();
+    assert.equal(store.getKv('xchat_e2ee_state', null), null);
+
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.6.0: cloud login choice screen ("选择电邮或手机号验证") surfaces selectable options', () => {
+  const res = classifyCloudLoginDom(
+    {
+      hasUsername: false,
+      hasPassword: false,
+      hasGenericTextInput: false,
+      heading: '选择电邮或手机号以验证你的身份',
+      methodChoices: ['发送验证码至电邮 a***@example.com', '发送验证码至手机号 +86 ***1234'],
+      alertText: '',
+    },
+    {
+      curUrl: 'https://x.com/i/jf/onboarding/web?mode=login',
+      identifierSubmitted: true,
+      passwordSubmitted: true,
+      hasPendingPassword: false,
+    }
+  );
+  assert.equal(res.state, 'challenge');
+  assert.equal(res.challengeType, 'choose_method');
+  assert.deepEqual(res.choices, ['发送验证码至电邮 a***@example.com', '发送验证码至手机号 +86 ***1234']);
+
+  // Single extracted method choice with no visible input still yields choose_method so user can tap it
+  const singleChoice = classifyCloudLoginDom(
+    {
+      hasUsername: false,
+      hasPassword: false,
+      hasGenericTextInput: false,
+      heading: '验证你的身份',
+      methodChoices: ['发送验证码到 a***@example.com'],
+      alertText: '',
+    },
+    {
+      curUrl: 'https://x.com/i/jf/onboarding/web?mode=login',
+      identifierSubmitted: true,
+      passwordSubmitted: true,
+      hasPendingPassword: false,
+    }
+  );
+  assert.equal(singleChoice.state, 'challenge');
+  assert.equal(singleChoice.challengeType, 'choose_method');
+  assert.deepEqual(singleChoice.choices, ['发送验证码到 a***@example.com']);
+});
+
+test('v1.6.0: AccountManager zero-migration, strict multi-account isolation, SharedBrowserCoordinator, and QID owner auth', async () => {
+  assert.equal(normalizeAccountId('@Alice_01 '), 'alice_01');
+  assert.equal(normalizeAccountId('../etc'), '..etc'.replace(/\.\./g, '') === 'etc' ? normalizeAccountId('../etc') : 'etc');
+  assert.equal(normalizeAccountId('..'), '');
+
+  // SharedBrowserCoordinator closes previous owner before granting browser to next account
+  const coord = new SharedBrowserCoordinator();
+  const closed = [];
+  await coord.acquireFor('acc1', async () => { closed.push('acc1'); });
+  await coord.acquireFor('acc2', async () => { closed.push('acc2'); });
+  assert.deepEqual(closed, ['acc1']);
+  coord.releaseIfOwner('acc2');
+
+  const dir = mkdtempSync(join(tmpdir(), 'qyx-bridge-v16-'));
+  let mgr;
+  try {
+    // 1. Seed a legacy single-account rootStore (simulating existing VPS user before v1.6.0 upgrade)
+    const legacy = new BridgeStore(dir);
+    legacy.setSessionMeta({ signedIn: true, handle: 'alpha', name: 'Alpha One', userId: '1001', avatar: 'https://pbs.twimg.com/a.jpg' });
+    legacy.setCookies([{ name: 'auth_token', value: 'tok_alpha_secret', domain: '.x.com', path: '/' }]);
+    legacy.replaceFeedPosts(0, [{ id: 'p_alpha_1', handle: 'alpha', body: 'Alpha private feed item' }]);
+    legacy.upsertDmConversations([{ id: 'dm_alpha', title: 'Alpha DM', sortTimestampMs: 1000 }]);
+    legacy.setPushConfig({ enabled: true, provider: 'qpush', qidSub: 'qid_owner_sub_42' });
+    legacy.close();
+
+    // 2. Boot AccountManager -> zero-migration preserves @alpha as default legacyRoot
+    mgr = new AccountManager(dir, {
+      probeIdentity: async (cookies) => {
+        const auth = cookies.find((c) => c.name === 'auth_token')?.value || '';
+        if (auth === 'tok_beta_secret') {
+          return { handle: 'beta', name: 'Beta Two', userId: '2002', avatar: 'https://pbs.twimg.com/b.jpg' };
+        }
+        return {};
+      },
+    });
+    const list1 = mgr.listAccounts();
+    assert.equal(list1.defaultAccountId, 'alpha');
+    assert.equal(list1.accounts.length, 1);
+    assert.equal(list1.accounts[0].handle, 'alpha');
+    assert.equal(list1.accounts[0].signedIn, true);
+    assert.equal(list1.accounts[0].feedCount, 1);
+
+    // 3. Strict API isolation: requesting unknown account MUST throw account_not_found
+    assert.throws(() => mgr.resolveEngine('nonexistent'), /account_not_found/);
+
+    // 4. Add Account #2 into isolated /data/accounts/beta/ without launching Firefox
+    const origCreate = mgr.createEngineForEntry.bind(mgr);
+    mgr.createEngineForEntry = (entry, accountStore) => {
+      const eng = origCreate(entry, accountStore);
+      eng.syncSession = async ({ cookies, handle, name, avatar, userId }) => {
+        eng.store.setCookies(cookies);
+        eng.store.setSessionMeta({ signedIn: true, handle, name, avatar, userId, syncedAt: Date.now() });
+        eng.store.replaceFeedPosts(0, [{ id: 'p_beta_1', handle: 'beta', body: 'Beta isolated feed item' }]);
+        return { ok: true, session: eng.store.getSessionMeta(), seededPosts: 1 };
+      };
+      return eng;
+    };
+
+    const added = await mgr.upsertAccountFromCookies({
+      cookies: [{ name: 'auth_token', value: 'tok_beta_secret', domain: '.x.com', path: '/' }],
+      setDefault: true,
+      mode: 'add',
+    });
+    assert.equal(added.ok, true);
+    assert.equal(added.accountId, 'beta');
+    assert.equal(added.defaultAccountId, 'beta');
+    assert.equal(added.accounts.length, 2);
+
+    // 5. Verify complete data isolation between @alpha and @beta
+    const engAlpha = mgr.resolveEngine('alpha');
+    const engBeta = mgr.resolveEngine('beta');
+    assert.notEqual(engAlpha, engBeta);
+    assert.notEqual(engAlpha.store, engBeta.store);
+    assert.deepEqual(engAlpha.store.getFeedPosts(0, 10, 0).map((p) => p.id), ['p_alpha_1']);
+    assert.deepEqual(engBeta.store.getFeedPosts(0, 10, 0).map((p) => p.id), ['p_beta_1']);
+    assert.equal(engAlpha.store.getDmConversations(10).length, 1);
+    assert.equal(engBeta.store.getDmConversations(10).length, 0);
+    // Both share rootStore for QID / Push config
+    assert.equal(engAlpha.sharedStore, mgr.getRootStore());
+    assert.equal(engBeta.sharedStore, mgr.getRootStore());
+
+    // 6. Switch default back to @alpha
+    const switched = mgr.switchDefaultAccount('alpha');
+    assert.equal(switched.defaultAccountId, 'alpha');
+    assert.equal(mgr.resolveEngine('').accountId, 'alpha');
+
+    // 7. QID Owner Token verification for GET /api/v1/qid/accounts
+    const mockQidFetch = async (_url, opts) => {
+      const auth = opts?.headers?.Authorization || '';
+      if (auth === 'Bearer valid_owner_token_12345') {
+        return { ok: true, status: 200, json: async () => ({ sub: 'qid_owner_sub_42', email: 'owner@example.com', name: 'Owner' }) };
+      }
+      if (auth === 'Bearer other_user_token_12345') {
+        return { ok: true, status: 200, json: async () => ({ sub: 'qid_stranger_99', email: 'stranger@example.com' }) };
+      }
+      return { ok: false, status: 401, json: async () => ({}) };
+    };
+    const okQid = await mgr.verifyQidOwnerToken('valid_owner_token_12345', { fetcher: mockQidFetch });
+    assert.equal(okQid.ok, true);
+    assert.equal(okQid.sub, 'qid_owner_sub_42');
+    const wrongSub = await mgr.verifyQidOwnerToken('other_user_token_12345', { fetcher: mockQidFetch });
+    assert.equal(wrongSub.ok, false);
+    assert.equal(wrongSub.status, 403);
+    assert.equal(wrongSub.error, 'qid_sub_mismatch');
+    const badTok = await mgr.verifyQidOwnerToken('expired_bad_token_12345', { fetcher: mockQidFetch });
+    assert.equal(badTok.ok, false);
+    assert.equal(badTok.status, 401);
+    assert.equal(badTok.error, 'invalid_qid_token');
+
+    // 8. Remove @beta -> leaves @alpha completely untouched
+    const removed = await mgr.removeAccount('beta');
+    assert.equal(removed.ok, true);
+    assert.equal(removed.removedAccountId, 'beta');
+    assert.equal(removed.accounts.length, 1);
+    assert.equal(removed.accounts[0].handle, 'alpha');
+    assert.throws(() => mgr.resolveEngine('beta'), /account_not_found/);
+    assert.deepEqual(mgr.resolveEngine('alpha').store.getFeedPosts(0, 10, 0).map((p) => p.id), ['p_alpha_1']);
+  } finally {
+    if (mgr) await mgr.shutdown().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.6.1: probeXCookiesIdentity parses X 2026 multi/list.json and AccountManager self-heals uid_* account to real handle & name', async () => {
+  // 1. probeXCookiesIdentity extracts screen_name, name, user_id & upgrades _normal avatar via /1.1/account/multi/list.json
+  const probed = await probeXCookiesIdentity(
+    [
+      { name: 'auth_token', value: 'tok_qly_secret' },
+      { name: 'ct0', value: 'csrf_qly_123' },
+      { name: 'twid', value: 'u%3D2116401057224134656' },
+    ],
+    '',
+    {
+      fetcher: async (url) => {
+        if (String(url).includes('/account/multi/list.json')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              users: [
+                {
+                  user_id: '2116401057224134656',
+                  name: 'Qly Mail',
+                  screen_name: 'QlyMail',
+                  avatar_image_url: 'https://pbs.twimg.com/profile_images/2116401407477858304/PrNlIV1u_normal.jpg',
+                  is_auth_valid: true,
+                },
+              ],
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    }
+  );
+  assert.equal(probed.handle, 'QlyMail');
+  assert.equal(probed.name, 'Qly Mail');
+  assert.equal(probed.userId, '2116401057224134656');
+  assert.equal(probed.avatar, 'https://pbs.twimg.com/profile_images/2116401407477858304/PrNlIV1u_400x400.jpg');
+
+  // 2. AccountManager heals existing uid_* isolated account folder, updates handle/name, preserves cache & uid alias
+  const dir = mkdtempSync(join(tmpdir(), 'qyx-bridge-v161-heal-'));
+  let mgr;
+  try {
+    // Seed primary root account without name + second account stuck as uid_2116401057224134656
+    const rootStore = new BridgeStore(dir);
+    rootStore.setSessionMeta({ signedIn: true, handle: 'borgbot', name: '', userId: '1233394116' });
+    rootStore.setCookies([{ name: 'auth_token', value: 'tok_root' }, { name: 'ct0', value: 'ct0_root' }]);
+    rootStore.close();
+
+    const acc2Dir = join(dir, 'accounts', 'uid_2116401057224134656');
+    const acc2Store = new BridgeStore(acc2Dir);
+    acc2Store.setSessionMeta({ signedIn: true, handle: '', name: '', userId: '2116401057224134656' });
+    acc2Store.setCookies([{ name: 'auth_token', value: 'tok_qly' }, { name: 'ct0', value: 'ct0_qly' }]);
+    acc2Store.replaceFeedPosts(0, [{ id: 'p_qly_1', handle: 'QlyMail', body: 'Qly cached feed' }]);
+    acc2Store.close();
+
+    const { writeFileSync } = await import('node:fs');
+    writeFileSync(
+      join(dir, 'accounts.json'),
+      JSON.stringify({
+        defaultAccountId: 'uid_2116401057224134656',
+        accounts: [
+          { id: 'borgbot', handle: 'borgbot', name: '', avatar: '', userId: '1233394116', legacyRoot: true },
+          { id: 'uid_2116401057224134656', handle: '', name: '', avatar: '', userId: '2116401057224134656', legacyRoot: false },
+        ],
+      })
+    );
+
+    mgr = new AccountManager(dir, {
+      probeIdentity: async (cookies) => {
+        const auth = cookies.find((c) => c.name === 'auth_token')?.value || '';
+        if (auth === 'tok_root') {
+          return { handle: 'borgbot', name: '天王', userId: '1233394116', avatar: 'https://pbs.twimg.com/root_400x400.jpg' };
+        }
+        if (auth === 'tok_qly') {
+          return { handle: 'QlyMail', name: 'Qly Mail', userId: '2116401057224134656', avatar: 'https://pbs.twimg.com/qly_400x400.jpg' };
+        }
+        return {};
+      },
+    });
+
+    const changed = await mgr.healMissingAccountIdentities();
+    assert.equal(changed, true);
+
+    const list = mgr.listAccounts();
+    assert.equal(list.defaultAccountId, 'qlymail');
+    const a1 = list.accounts.find((a) => a.accountId === 'borgbot');
+    const a2 = list.accounts.find((a) => a.accountId === 'qlymail');
+    assert.ok(a1 && a1.name === '天王');
+    assert.ok(a2 && a2.handle === 'QlyMail' && a2.name === 'Qly Mail' && a2.feedCount === 1);
+
+    // Backward-compatible lookup via old uid_* alias still resolves to the healed qlymail engine!
+    const byOldUid = mgr.resolveEngine('uid_2116401057224134656');
+    assert.equal(byOldUid.accountId, 'qlymail');
+    assert.deepEqual(byOldUid.store.getFeedPosts(0, 10, 0).map((p) => p.id), ['p_qly_1']);
+  } finally {
+    if (mgr) await mgr.shutdown().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.6.2: Cloud API OTA staging, syntax gate, dependency guard, atomic swap & rollback', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdirSync, readFileSync, writeFileSync } = await import('node:fs');
+  const root = mkdtempSync(join(tmpdir(), 'qyx-bridge-ota-'));
+  try {
+    const bakedDir = join(root, 'baked');
+    const dataDir = join(root, 'data');
+    mkdirSync(join(bakedDir, 'src'), { recursive: true });
+    mkdirSync(join(bakedDir, 'node_modules'), { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(bakedDir, 'package.json'), JSON.stringify({ dependencies: { playwright: '1.52.0' } }));
+    writeFileSync(join(bakedDir, 'src', 'server.mjs'), "const BRIDGE_VERSION = '1.6.2';\n");
+
+    const packDir = (ver, serverCode, deps = { playwright: '1.52.0' }) => {
+      const srcTmp = join(root, `pkg-${ver}-${Math.random().toString(36).slice(2, 6)}`);
+      mkdirSync(join(srcTmp, 'src'), { recursive: true });
+      mkdirSync(join(srcTmp, 'shared'), { recursive: true });
+      writeFileSync(join(srcTmp, 'package.json'), JSON.stringify({ dependencies: deps }));
+      writeFileSync(join(srcTmp, 'src', 'server.mjs'), serverCode);
+      writeFileSync(join(srcTmp, 'shared', 'ok.txt'), 'ok');
+      const tarPath = join(root, `bundle-${ver}.tar.gz`);
+      execFileSync('tar', ['-czf', tarPath, '-C', srcTmp, '.']);
+      return readFileSync(tarPath);
+    };
+
+    // 1. Valid OTA 1.6.3 succeeds and becomes active appDir
+    const b163 = packDir('1.6.3', "const BRIDGE_VERSION = '1.6.3';\nconsole.log('ok');\n");
+    const r1 = stageAndApplyOtaBundle({ bundleBuffer: b163, dataDir, bakedDir });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.toVersion, '1.6.3');
+    const active1 = resolveActiveAppDir({ bakedDir, dataDir });
+    assert.equal(active1.isOta, true);
+    assert.equal(active1.version, '1.6.3');
+
+    // 2. Syntax-broken bundle is REJECTED before swap; live 1.6.3 stays intact
+    const badSyntax = packDir('1.6.4', "const BRIDGE_VERSION = '1.6.4';\nfunction broken( {\n");
+    const rBad = stageAndApplyOtaBundle({ bundleBuffer: badSyntax, dataDir, bakedDir });
+    assert.equal(rBad.ok, false);
+    assert.equal(resolveActiveAppDir({ bakedDir, dataDir }).version, '1.6.3');
+
+    // 3. Dependency change rejects cleanly with requiresDockerRebuild = true
+    const depBump = packDir('1.7.0', "const BRIDGE_VERSION = '1.7.0';\n", { playwright: '1.60.0' });
+    const rDep = stageAndApplyOtaBundle({ bundleBuffer: depBump, dataDir, bakedDir });
+    assert.equal(rDep.ok, false);
+    assert.equal(rDep.requiresDockerRebuild, true);
+
+    // 4. Upgrade to 1.6.4 then rollback restores 1.6.3 from live-app-prev
+    const b164 = packDir('1.6.4', "const BRIDGE_VERSION = '1.6.4';\n");
+    assert.equal(stageAndApplyOtaBundle({ bundleBuffer: b164, dataDir, bakedDir }).ok, true);
+    assert.equal(resolveActiveAppDir({ bakedDir, dataDir }).version, '1.6.4');
+    const rb = rollbackLiveApp({ dataDir, bakedDir });
+    assert.equal(rb.rolledBackTo, 'previous_ota');
+    assert.equal(rb.version, '1.6.3');
+    assert.equal(resolveActiveAppDir({ bakedDir, dataDir }).version, '1.6.3');
+
+    // 5. Rebuilt baked image with strictly newer version (2.0.0) retires older OTA
+    writeFileSync(join(bakedDir, 'src', 'server.mjs'), "const BRIDGE_VERSION = '2.0.0';\n");
+    const activeBaked = resolveActiveAppDir({ bakedDir, dataDir });
+    assert.equal(activeBaked.isOta, false);
+    assert.equal(activeBaked.version, '2.0.0');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

@@ -90,6 +90,8 @@ export function getNormalizers() {
   });
   const DirectMessageNormalizer = loadEtsModule('DirectMessageNormalizer.ets');
   const xNetHookScript = readFileSync(join(SHARED_DIR, 'x-net-hook.js'), 'utf8');
+  const readInboxScript = readFileSync(join(SHARED_DIR, 'read-inbox.js'), 'utf8');
+  const writeComposerScript = readFileSync(join(SHARED_DIR, 'write-composer.js'), 'utf8');
 
   cached = {
     TextTokenizer,
@@ -99,6 +101,8 @@ export function getNormalizers() {
     NotificationsNormalizer,
     DirectMessageNormalizer,
     xNetHookScript,
+    readInboxScript,
+    writeComposerScript,
   };
   return cached;
 }

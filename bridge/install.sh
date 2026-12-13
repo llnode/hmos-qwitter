@@ -15,7 +15,9 @@ INSTALL_DIR="${INSTALL_DIR:-/opt/qwitter-bridge}"
 REPO_ARCHIVE_URL="${REPO_ARCHIVE_URL:-https://github.com/llnode/hmos-qwitter/archive/refs/heads/main.tar.gz}"
 DOMAIN=""
 PORT="8787"
+PORT_SET="0"
 UPGRADE_DOMAIN="0"
+UPGRADE_SERVICE="0"
 NON_INTERACTIVE="0"
 BUNDLE_PATH=""
 KEEP_HTTP_PORT="0"
@@ -33,6 +35,7 @@ while [ $# -gt 0 ]; do
       ;;
     --port|-p)
       PORT="${2:-8787}"
+      PORT_SET="1"
       shift 2
       ;;
     --dir)
@@ -45,6 +48,11 @@ while [ $# -gt 0 ]; do
       ;;
     --upgrade-domain|--enable-https)
       UPGRADE_DOMAIN="1"
+      shift
+      ;;
+    --upgrade-service|--upgrade)
+      UPGRADE_SERVICE="1"
+      NON_INTERACTIVE="1"
       shift
       ;;
     --keep-http-port)
@@ -229,8 +237,25 @@ fi
 step "4/6 生成/更新环境配置与访问密钥 (.env)"
 ENV_FILE="$INSTALL_DIR/.env"
 EXISTING_TOKEN=""
+EXISTING_DOMAIN=""
+EXISTING_PORT=""
+EXISTING_BIND_ADDR=""
 if [ -f "$ENV_FILE" ]; then
   EXISTING_TOKEN="$($SUDO grep -E '^BRIDGE_TOKEN=' "$ENV_FILE" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+  EXISTING_DOMAIN="$($SUDO grep -E '^BRIDGE_DOMAIN=' "$ENV_FILE" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+  EXISTING_PORT="$($SUDO grep -E '^BRIDGE_PORT=' "$ENV_FILE" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+  EXISTING_BIND_ADDR="$($SUDO grep -E '^BRIDGE_BIND_ADDR=' "$ENV_FILE" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+fi
+
+if [ -z "$DOMAIN" ] && [ -n "$EXISTING_DOMAIN" ]; then
+  if [ "$UPGRADE_SERVICE" = "1" ] || [ "$NON_INTERACTIVE" = "1" ]; then
+    DOMAIN="$(normalize_domain "$EXISTING_DOMAIN")"
+    log "保留已有域名与 HTTPS 配置（${DOMAIN}），无损原地升级。"
+  fi
+fi
+
+if [ "$PORT_SET" != "1" ] && [ -n "$EXISTING_PORT" ] && printf '%s' "$EXISTING_PORT" | grep -Eq '^[0-9]{2,5}$'; then
+  PORT="$EXISTING_PORT"
 fi
 
 if [ -n "$EXISTING_TOKEN" ] && [ "${#EXISTING_TOKEN}" -ge 16 ]; then
@@ -259,14 +284,22 @@ upsert_env() {
 
 upsert_env "BRIDGE_TOKEN" "$BRIDGE_TOKEN"
 upsert_env "BRIDGE_PORT" "$PORT"
-upsert_env "FEED_POLL_INTERVAL_SEC" "60"
-upsert_env "PUSH_POLL_INTERVAL_SEC" "60"
-upsert_env "MAX_BROWSER_RSS_MB" "650"
+if [ "$UPGRADE_SERVICE" != "1" ] || ! $SUDO grep -qE '^FEED_POLL_INTERVAL_SEC=' "$ENV_FILE" 2>/dev/null; then
+  upsert_env "FEED_POLL_INTERVAL_SEC" "60"
+fi
+if [ "$UPGRADE_SERVICE" != "1" ] || ! $SUDO grep -qE '^PUSH_POLL_INTERVAL_SEC=' "$ENV_FILE" 2>/dev/null; then
+  upsert_env "PUSH_POLL_INTERVAL_SEC" "60"
+fi
+if [ "$UPGRADE_SERVICE" != "1" ] || ! $SUDO grep -qE '^MAX_BROWSER_RSS_MB=' "$ENV_FILE" 2>/dev/null; then
+  upsert_env "MAX_BROWSER_RSS_MB" "650"
+fi
 
 if [ -n "$DOMAIN" ]; then
   upsert_env "BRIDGE_DOMAIN" "$DOMAIN"
   if [ "$KEEP_HTTP_PORT" = "1" ]; then
     upsert_env "BRIDGE_BIND_ADDR" "0.0.0.0"
+  elif [ "$UPGRADE_SERVICE" = "1" ] && [ -n "$EXISTING_BIND_ADDR" ]; then
+    upsert_env "BRIDGE_BIND_ADDR" "$EXISTING_BIND_ADDR"
   else
     upsert_env "BRIDGE_BIND_ADDR" "127.0.0.1"
   fi
@@ -362,5 +395,6 @@ cat <<EOF
 ==========================================================
 EOF
 
-printf 'QWITTER_INSTALL_RESULT={"ok":true,"url":"%s","token":"%s","domain":"%s","https":%s,"httpsVerified":%s,"ip":"%s","port":%s}\n' \
-  "$SERVER_URL" "$BRIDGE_TOKEN" "$DOMAIN" "$([ -n "$DOMAIN" ] && echo true || echo false)" "$HTTPS_VERIFIED" "${PUBLIC_IP:-}" "$PORT"
+INSTALLED_VERSION="$($SUDO grep -E "BRIDGE_VERSION\s*=" "$INSTALL_DIR/src/server.mjs" 2>/dev/null | head -n 1 | sed -E "s/.*['\"]([0-9]+\.[0-9]+\.[0-9]+)['\"].*/\1/" || true)"
+printf 'QWITTER_INSTALL_RESULT={"ok":true,"url":"%s","token":"%s","domain":"%s","https":%s,"httpsVerified":%s,"ip":"%s","port":%s,"version":"%s"}\n' \
+  "$SERVER_URL" "$BRIDGE_TOKEN" "$DOMAIN" "$([ -n "$DOMAIN" ] && echo true || echo false)" "$HTTPS_VERIFIED" "${PUBLIC_IP:-}" "$PORT" "${INSTALLED_VERSION:-}"

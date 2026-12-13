@@ -218,12 +218,17 @@ export class ThreadData {
 }
 
 export class ProfileData {
+  userId: string = '';
   handle: string = '';
   name: string = '';
   bio: string = '';
   avatar: string = '';
   banner: string = '';
   verified: boolean = false;
+  isFollowing: boolean = false;
+  followedBy: boolean = false;
+  isMuting: boolean = false;
+  isBlocking: boolean = false;
   location: string = '';
   website: string = '';
   websiteUrl: string = '';

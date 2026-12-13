@@ -1184,6 +1184,7 @@ function findTimelineInstructions(root: JsonMap): Object[] {
 export function parseProfileFromUserResult(userResult: JsonMap | null): ProfileData | null {
   if (!userResult) return null;
   const unwrapped = getMap(getMap(userResult, 'user'), 'result') ||
+    getMap(getMap(userResult, 'user_result_by_screen_name'), 'result') ||
     getMap(getMap(userResult, 'user_results'), 'result') ||
     userResult;
   const legacy = getMap(unwrapped, 'legacy');
@@ -1192,11 +1193,14 @@ export function parseProfileFromUserResult(userResult: JsonMap | null): ProfileD
   if (!handle) return null;
 
   const p = new ProfileData();
+  p.userId = getStr(unwrapped, 'rest_id');
   p.handle = handle;
   p.name = getStr(core, 'name') || getStr(legacy, 'name') || '@' + handle;
   const profileBio = getMap(unwrapped, 'profile_bio');
   let rawBio = getStr(legacy, 'description') || getStr(profileBio, 'description');
-  const descUrls = getArr(getMap(getMap(legacy, 'entities'), 'description'), 'urls');
+  const descUrls = getArr(getMap(getMap(legacy, 'entities'), 'description'), 'urls').length > 0
+    ? getArr(getMap(getMap(legacy, 'entities'), 'description'), 'urls')
+    : getArr(getMap(getMap(profileBio, 'entities'), 'description'), 'urls');
   for (let i = 0; i < descUrls.length; i++) {
     const u = asMap(descUrls[i]);
     if (!u) continue;
@@ -1213,6 +1217,11 @@ export function parseProfileFromUserResult(userResult: JsonMap | null): ProfileD
   const bannerObj = getMap(unwrapped, 'banner');
   p.banner = getStr(legacy, 'profile_banner_url') || getStr(bannerObj, 'image_url');
   p.verified = getBool(unwrapped, 'is_blue_verified') || getBool(legacy, 'verified');
+  const relPersp = getMap(unwrapped, 'relationship_perspectives');
+  p.isFollowing = getBool(relPersp, 'following') || getBool(legacy, 'following');
+  p.followedBy = getBool(relPersp, 'followed_by') || getBool(legacy, 'followed_by');
+  p.isMuting = getBool(relPersp, 'muting') || getBool(legacy, 'muting');
+  p.isBlocking = getBool(relPersp, 'blocking') || getBool(legacy, 'blocking');
   p.location = getStr(getMap(unwrapped, 'location'), 'location') || getStr(legacy, 'location');
   const relCounts = getMap(unwrapped, 'relationship_counts');
   const hasFollowingCount = getField(legacy, 'friends_count') !== undefined || getField(relCounts, 'following') !== undefined;
@@ -1222,14 +1231,22 @@ export function parseProfileFromUserResult(userResult: JsonMap | null): ProfileD
   p.followersPath = '/' + handle + '/followers';
   p.aboutPath = '/' + handle + '/about';
   p.editPath = '/settings/profile';
-  const urls = getArr(getMap(getMap(legacy, 'entities'), 'url'), 'urls');
+  const legacyUrls = getArr(getMap(getMap(legacy, 'entities'), 'url'), 'urls');
+  const bioUrls = getArr(getMap(getMap(profileBio, 'entities'), 'url'), 'urls');
+  const urls = legacyUrls.length > 0 ? legacyUrls : bioUrls;
   if (urls.length > 0) {
     const firstUrl = asMap(urls[0]);
     p.website = getStr(firstUrl, 'display_url');
     p.websiteUrl = getStr(firstUrl, 'expanded_url');
   }
+  const createdMs = getNum(core, 'created_at_ms');
   const created = getStr(core, 'created_at') || getStr(legacy, 'created_at');
-  if (created) {
+  if (createdMs > 0) {
+    const d = new Date(createdMs);
+    if (Number.isFinite(d.getTime())) {
+      p.joined = d.getFullYear().toString() + '-' + (d.getMonth() + 1).toString();
+    }
+  } else if (created) {
     const d = new Date(Date.parse(created));
     if (Number.isFinite(d.getTime())) {
       p.joined = d.getFullYear().toString() + '-' + (d.getMonth() + 1).toString();
@@ -1261,7 +1278,9 @@ export function parseTimelineGraphQL(op: string, rawJson: string): TimelineBatch
   const isUserTimeline = op.startsWith('User') || op === 'Likes';
   const isAuthoredUserTimeline = op.startsWith('User') && op !== 'UserLikes';
   if (isUserTimeline) {
-    const directUser = getMap(getMap(getMap(parsed, 'data'), 'user'), 'result');
+    const data = getMap(parsed, 'data');
+    const directUser = getMap(getMap(data, 'user'), 'result') ||
+      getMap(getMap(data, 'user_result_by_screen_name'), 'result');
     const directProfile = parseProfileFromUserResult(directUser);
     if (directProfile) batch.profile = directProfile;
   }

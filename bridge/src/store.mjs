@@ -130,6 +130,7 @@ export class BridgeStore {
     this.db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
     this.initSchema();
     this.migrateLegacyPayloadsOnce();
+    this.purgePoisonedProfiles();
   }
 
   encode(value) {
@@ -349,6 +350,7 @@ export class BridgeStore {
 
   clearSession() {
     this.deleteKv('session_cookies');
+    this.deleteKv('xchat_e2ee_state');
     this.setKv('session_meta', {
       signedIn: false,
       handle: '',
@@ -520,10 +522,10 @@ export class BridgeStore {
   }
 
   // ── Notifications (up to 2,000 items per tab) ───────────────────────
-  getNotifications(tab, limit = 80) {
+  getNotifications(tab, limit = 80, offset = 0) {
     const rows = this.db.prepare(
-      'SELECT payload FROM notifications WHERE tab = ? ORDER BY timestamp_ms DESC LIMIT ?'
-    ).all(tab, Math.max(1, Math.min(NOTIF_MAX_PER_TAB, limit)));
+      'SELECT payload FROM notifications WHERE tab = ? ORDER BY timestamp_ms DESC LIMIT ? OFFSET ?'
+    ).all(tab, Math.max(1, Math.min(NOTIF_MAX_PER_TAB, limit)), Math.max(0, Number(offset) || 0));
     const out = [];
     for (const r of rows) {
       const obj = this.decode(r.payload);
@@ -628,6 +630,30 @@ export class BridgeStore {
 
   markDmPushed(convId, sortTs) {
     this.db.prepare('UPDATE dm_conversations SET pushed_ts = ? WHERE conv_id = ?').run(Number(sortTs) || Date.now(), String(convId));
+  }
+
+  getDmConversation(convId) {
+    const cid = String(convId || '').trim();
+    if (!cid) return null;
+    const row = this.db.prepare('SELECT payload FROM dm_conversations WHERE conv_id = ?').get(cid);
+    return row ? this.decode(row.payload) : null;
+  }
+
+  markDmConversationRead(convId) {
+    const cid = String(convId || '').trim();
+    if (!cid) return;
+    const existing = this.getDmConversation(cid);
+    if (existing && existing.unread) {
+      existing.unread = false;
+      this.db.prepare('UPDATE dm_conversations SET payload = ? WHERE conv_id = ?').run(this.encode(existing), cid);
+    }
+  }
+
+  deleteDmMessage(convId, msgId) {
+    const cid = String(convId || '').trim();
+    const mid = String(msgId || '').trim();
+    if (!cid || !mid) return;
+    this.db.prepare('DELETE FROM dm_messages WHERE conv_id = ? AND msg_id = ?').run(cid, mid);
   }
 
   getDmMessages(convId, limit = 120, beforeTs = 0) {
@@ -736,7 +762,8 @@ export class BridgeStore {
   saveProfile(handle, profileData) {
     if (!handle) return;
     const hLower = String(handle).replace(/^@/, '').trim().toLowerCase();
-    if (!hLower) return;
+    const profHandle = String(profileData?.handle || '').replace(/^@/, '').trim().toLowerCase();
+    if (!hLower || (profHandle && profHandle !== hLower)) return;
     this.db.prepare(`
       INSERT INTO profiles (handle_lower, updated_at, payload) VALUES (?, ?, ?)
       ON CONFLICT(handle_lower) DO UPDATE SET updated_at = excluded.updated_at, payload = excluded.payload
@@ -754,7 +781,58 @@ export class BridgeStore {
     const row = this.db.prepare('SELECT updated_at, payload FROM profiles WHERE handle_lower = ?').get(hLower);
     if (!row) return null;
     const data = this.decode(row.payload);
-    return data ? { updatedAt: Number(row.updated_at), data } : null;
+    if (!data) return null;
+    const storedHandle = String(data.handle || '').replace(/^@/, '').trim().toLowerCase();
+    if (storedHandle && storedHandle !== hLower) {
+      // Auto-evict poisoned cross-handle cache entry
+      this.deleteProfileCache(hLower);
+      return null;
+    }
+    return { updatedAt: Number(row.updated_at), data };
+  }
+
+  deleteProfileCache(handle) {
+    const hLower = String(handle || '').replace(/^@/, '').trim().toLowerCase();
+    if (!hLower) return;
+    this.db.prepare('DELETE FROM profiles WHERE handle_lower = ?').run(hLower);
+    this.db.prepare('DELETE FROM profile_tab_posts WHERE handle_lower = ?').run(hLower);
+    this.db.prepare('DELETE FROM profile_tab_meta WHERE handle_lower = ?').run(hLower);
+  }
+
+  clearProfileTabCache(handle, tab) {
+    const hLower = String(handle || '').replace(/^@/, '').trim().toLowerCase();
+    if (!hLower) return;
+    const cleanTab = Number(tab) || 0;
+    this.db.prepare('DELETE FROM profile_tab_posts WHERE handle_lower = ? AND tab = ?').run(hLower, cleanTab);
+    this.db.prepare('DELETE FROM profile_tab_meta WHERE handle_lower = ? AND tab = ?').run(hLower, cleanTab);
+  }
+
+  purgePoisonedProfiles() {
+    try {
+      const rows = this.db.prepare('SELECT handle_lower, payload FROM profiles').all();
+      let purged = 0;
+      for (const r of rows) {
+        const data = this.decode(r.payload);
+        const storedHandle = String(data?.handle || '').replace(/^@/, '').trim().toLowerCase();
+        if (!data || (storedHandle && storedHandle !== String(r.handle_lower || '').toLowerCase())) {
+          this.deleteProfileCache(r.handle_lower);
+          purged++;
+        }
+      }
+      return purged;
+    } catch {
+      return 0;
+    }
+  }
+
+  patchProfileRelationship(handle, patch = {}) {
+    const existing = this.getProfile(handle);
+    if (!existing || !existing.data) return;
+    const next = { ...existing.data };
+    if (patch.isFollowing !== undefined) next.isFollowing = Boolean(patch.isFollowing);
+    if (patch.isMuting !== undefined) next.isMuting = Boolean(patch.isMuting);
+    if (patch.isBlocking !== undefined) next.isBlocking = Boolean(patch.isBlocking);
+    this.saveProfile(handle, next);
   }
 
   getProfileTabPosts(handle, tab = 0, limit = 60, offset = 0) {
@@ -852,6 +930,90 @@ export class BridgeStore {
     if (!row) return null;
     const data = this.decode(row.payload);
     return data ? { updatedAt: Number(row.updated_at), data } : null;
+  }
+
+  invalidateThread(tweetId) {
+    if (!tweetId) return;
+    this.db.prepare('DELETE FROM threads WHERE tweet_id = ?').run(String(tweetId));
+  }
+
+  updateCachedPostMutation(tweetId, patch = {}) {
+    const id = String(tweetId || '').trim();
+    if (!id) return;
+    const applyPatch = (post) => {
+      if (!post || String(post.id || '') !== id) return false;
+      let changed = false;
+      if (patch.liked !== undefined && Boolean(post.liked) !== Boolean(patch.liked)) {
+        post.liked = Boolean(patch.liked);
+        changed = true;
+      }
+      if (patch.reposted !== undefined && Boolean(post.reposted) !== Boolean(patch.reposted)) {
+        post.reposted = Boolean(patch.reposted);
+        changed = true;
+      }
+      if (patch.bookmarked !== undefined && Boolean(post.bookmarked) !== Boolean(patch.bookmarked)) {
+        post.bookmarked = Boolean(patch.bookmarked);
+        changed = true;
+      }
+      return changed;
+    };
+
+    try {
+      const feedRows = this.db.prepare('SELECT tab, post_id, payload FROM feed_posts WHERE post_id = ?').all(id);
+      for (const r of feedRows) {
+        const obj = this.decode(r.payload);
+        if (obj && applyPatch(obj)) {
+          this.db.prepare('UPDATE feed_posts SET payload = ? WHERE tab = ? AND post_id = ?').run(this.encode(obj), r.tab, r.post_id);
+        }
+      }
+      const profRows = this.db.prepare('SELECT handle_lower, tab, post_id, payload FROM profile_tab_posts WHERE post_id = ?').all(id);
+      for (const r of profRows) {
+        const obj = this.decode(r.payload);
+        if (obj && applyPatch(obj)) {
+          this.db.prepare('UPDATE profile_tab_posts SET payload = ? WHERE handle_lower = ? AND tab = ? AND post_id = ?')
+            .run(this.encode(obj), r.handle_lower, r.tab, r.post_id);
+        }
+      }
+      const threadRow = this.db.prepare('SELECT tweet_id, payload FROM threads WHERE tweet_id = ?').get(id);
+      if (threadRow) {
+        const th = this.decode(threadRow.payload);
+        if (th && th.focal && applyPatch(th.focal)) {
+          this.db.prepare('UPDATE threads SET payload = ? WHERE tweet_id = ?').run(this.encode(th), id);
+        }
+      }
+    } catch {}
+  }
+
+  deleteCachedPostById(tweetId) {
+    const id = String(tweetId || '').trim();
+    if (!id) return;
+    try {
+      this.db.prepare('DELETE FROM feed_posts WHERE post_id = ?').run(id);
+      this.db.prepare('DELETE FROM profile_tab_posts WHERE post_id = ?').run(id);
+      this.db.prepare('DELETE FROM threads WHERE tweet_id = ?').run(id);
+    } catch {}
+  }
+
+  pruneCachedPostsByHandle(handle) {
+    const hLower = String(handle || '').replace(/^@/, '').trim().toLowerCase();
+    if (!hLower) return;
+    try {
+      const feedRows = this.db.prepare('SELECT tab, post_id, payload FROM feed_posts').all();
+      const delFeed = this.db.prepare('DELETE FROM feed_posts WHERE tab = ? AND post_id = ?');
+      this.db.exec('BEGIN');
+      try {
+        for (const r of feedRows) {
+          const obj = this.decode(r.payload);
+          if (obj && String(obj.handle || '').toLowerCase() === hLower) {
+            delFeed.run(r.tab, r.post_id);
+          }
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch {}
   }
 
   getThreadsCount() {

@@ -22,4 +22,4 @@ COPY src ./src
 VOLUME ["/data"]
 EXPOSE 8787
 
-CMD ["node", "src/server.mjs"]
+CMD ["node", "src/bootstrap.mjs"]

@@ -5,6 +5,8 @@ const ALLOWED_MEDIA_HOSTS = new Set([
   'video.twimg.com',
   'abs.twimg.com',
   'ton.twimg.com',
+  'lh3.googleusercontent.com',
+  'account.qabc.net',
 ]);
 
 export function validateProxyMediaUrl(rawUrl) {
