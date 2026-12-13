@@ -1,6 +1,6 @@
 # Qwitter
 
-**只为热爱，去写**
+**更轻、更快的鸿蒙原生 X 客户端**
 
 Qwitter 是一款面向 **HarmonyOS NEXT（API 26+）** 手机、平板与 PC / 2in1 设备的原生 X（Twitter）客户端。基于 **ArkUI V2 + C++ 原生影音引擎（mpv / OHAudio）+ 私人中继双引擎** 构建，在兼顾原生流畅体验的同时，**全程不依赖任何 X 官方付费开发者 API**。
 
