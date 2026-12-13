@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
 import { i18n } from '@kit.LocalizationKit';
+import { notifyLocalAppSettingsChanged } from '../core/SoftBusSettingsCodec';
 import { resolveAppLocale, validLanguageChoice } from './LocalePolicy';
 
 const STORE: string = 'qyx-language';
@@ -63,6 +64,7 @@ export async function saveLanguage(context: common.UIAbilityContext, forPosts: b
   await store.flush();
   if (forPosts) AppStorage.setOrCreate('qyxTranslationLanguage', value);
   else applyUiLanguage(context, value);
+  notifyLocalAppSettingsChanged(forPosts ? 'translationLanguage' : 'appLanguage');
 }
 
 export function xLanguage(locale: string): string {

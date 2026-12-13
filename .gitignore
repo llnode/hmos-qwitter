@@ -7,6 +7,7 @@ node_modules/
 build/
 local.properties
 *.hap
+*.hap.sha256
 *.app
 *.p12
 *.p7b
@@ -23,3 +24,7 @@ evidence/
 *.keystore
 .env
 .env.*
+
+# Closed-source VPS bridge and bundled archive
+bridge/
+entry/src/main/resources/rawfile/qwitter-bridge.tar.gz

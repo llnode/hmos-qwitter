@@ -26,8 +26,14 @@ struct Track {
     OH_AVBuffer *buffer = nullptr;
     uint32_t inputIndex = 0;
     int32_t outputIndex = -1;
+    int32_t mediaType = -1;
     OH_AVCodecBufferAttr attr = {};
     bool ended = false;
+    bool eosAfterWrite = false;
+    bool hasWritten = false;
+    int64_t lastRawPts = 0;
+    int64_t lastWrittenPts = 0;
+    int64_t discontinuityShift = 0;
     ~Track()
     {
         if (buffer) OH_AVBuffer_Destroy(buffer);
@@ -37,9 +43,20 @@ struct Track {
     }
     void Read()
     {
+        if (eosAfterWrite) {
+            ended = true;
+            return;
+        }
         Check(OH_AVDemuxer_ReadSampleBuffer(demuxer, inputIndex, buffer), "read-sample");
         Check(OH_AVBuffer_GetBufferAttr(buffer, &attr), "sample-attributes");
-        ended = (attr.flags & AVCODEC_BUFFER_FLAGS_EOS) != 0;
+        const bool isEos = (attr.flags & AVCODEC_BUFFER_FLAGS_EOS) != 0;
+        if (isEos && attr.size > 0) {
+            // Preserve the final sample when demuxer combines payload bytes with EOS flag.
+            eosAfterWrite = true;
+            ended = false;
+        } else {
+            ended = isEos;
+        }
     }
 };
 
@@ -78,10 +95,20 @@ std::unique_ptr<Track> OpenTrack(const std::string &path, int32_t wanted, OH_AVM
             if (format) OH_AVFormat_Destroy(format);
             continue;
         }
+        if (wanted == MEDIA_TYPE_VID) {
+            int32_t rotation = 0;
+            if (OH_AVFormat_GetIntValue(format, OH_MD_KEY_ROTATION, &rotation)) {
+                rotation = ((rotation % 360) + 360) % 360;
+                if (rotation == 0 || rotation == 90 || rotation == 180 || rotation == 270) {
+                    (void)OH_AVMuxer_SetRotation(muxer, rotation);
+                }
+            }
+        }
         auto added = OH_AVMuxer_AddTrack(muxer, &track->outputIndex, format);
         OH_AVFormat_Destroy(format);
         Check(added, "add-track");
         track->inputIndex = index;
+        track->mediaType = wanted;
         track->demuxer = OH_AVDemuxer_CreateWithSource(track->source);
         if (!track->demuxer) throw std::runtime_error("track-demuxer");
         Check(OH_AVDemuxer_SelectTrackByID(track->demuxer, index), "select-track");
@@ -109,9 +136,23 @@ void Remux(const std::string &video, const std::string &audio, const std::string
     Check(OH_AVMuxer_Start(output.muxer), "start-muxer");
     output.started = true;
     for (auto &track : tracks) track->Read();
+    // Rebase timestamps when tracks start far from 0 (HLS MPEG-TS epoch PTS) or start negative
+    // (AAC priming / fMP4 B-frame offsets), avoiding clamping negative PTS onto duplicate pts=0.
     int64_t origin = INT64_MAX;
-    for (auto &track : tracks) if (!track->ended) origin = std::min(origin, track->attr.pts);
-    size_t samples = 0;
+    for (auto &track : tracks) {
+        if (!track->ended && track->attr.pts != INT64_MIN) {
+            origin = std::min(origin, track->attr.pts);
+        }
+    }
+    int64_t rebase = 0;
+    if (origin != INT64_MAX) {
+        if (origin > 1000000) {
+            rebase = origin - 500000;
+        } else if (origin < 0) {
+            rebase = origin;
+        }
+    }
+    size_t videoSamples = 0;
     for (;;) {
         Track *next = nullptr;
         for (auto &track : tracks) {
@@ -120,16 +161,42 @@ void Remux(const std::string &video, const std::string &audio, const std::string
         if (!next) break;
         if (next->attr.size > 0) {
             auto attr = next->attr;
-            attr.pts -= origin;
+            if (attr.pts == INT64_MIN) {
+                attr.pts = next->hasWritten ? (next->lastWrittenPts + 1) : 0;
+            } else {
+                const int64_t rawPts = attr.pts;
+                // Detect large backwards PTS jump across concatenated HLS discontinuity segments (> 1s back).
+                if (next->hasWritten && rawPts + 1000000 < next->lastRawPts) {
+                    const int64_t stepUs = next->mediaType == MEDIA_TYPE_AUD ? 21333 : 33333;
+                    const int64_t candidate = rawPts - rebase + next->discontinuityShift;
+                    if (candidate <= next->lastWrittenPts) {
+                        next->discontinuityShift += (next->lastWrittenPts + stepUs) - candidate;
+                    }
+                }
+                next->lastRawPts = rawPts;
+                int64_t adjPts = rawPts - rebase + next->discontinuityShift;
+                if (adjPts < 0) {
+                    adjPts = 0;
+                }
+                // Audio tracks must stay strictly monotonic for OH_AVMuxer MP4 stts validity.
+                if (next->mediaType == MEDIA_TYPE_AUD && next->hasWritten && adjPts <= next->lastWrittenPts) {
+                    adjPts = next->lastWrittenPts + 1;
+                }
+                attr.pts = adjPts;
+            }
+            next->hasWritten = true;
+            next->lastWrittenPts = attr.pts;
             Check(OH_AVBuffer_SetBufferAttr(next->buffer, &attr), "set-timestamp");
             Check(OH_AVMuxer_WriteSampleBuffer(output.muxer, next->outputIndex, next->buffer), "write-sample");
-            ++samples;
+            if (next->mediaType == MEDIA_TYPE_VID) {
+                ++videoSamples;
+            }
         }
         next->Read();
     }
-    if (!samples) throw std::runtime_error("empty-video");
-    Check(OH_AVMuxer_Stop(output.muxer), "finish-muxer");
+    if (!videoSamples) throw std::runtime_error("empty-video");
     output.started = false;
+    Check(OH_AVMuxer_Stop(output.muxer), "finish-muxer");
 }
 
 struct Work {
@@ -167,17 +234,25 @@ napi_value Start(napi_env env, napi_callback_info info)
         [](napi_env, void *data) {
             auto *job = static_cast<Work *>(data);
             try { Remux(job->video, job->audio, job->output, job->requireAudio); }
-            catch (const std::exception &error) { job->error = error.what(); }
+            catch (const std::exception &error) {
+                job->error = error.what();
+                unlink(job->output.c_str());
+            } catch (...) {
+                job->error = "remux-unknown";
+                unlink(job->output.c_str());
+            }
         },
         [](napi_env env, napi_status status, void *data) {
             std::unique_ptr<Work> job(static_cast<Work *>(data));
             napi_value result;
-            if (status != napi_ok && job->error.empty()) job->error = "remux-cancelled";
+            if (status != napi_ok && job->error.empty()) {
+                job->error = "remux-cancelled";
+                unlink(job->output.c_str());
+            }
             if (job->error.empty()) {
                 napi_get_undefined(env, &result);
                 napi_resolve_deferred(env, job->deferred, result);
             } else {
-                unlink(job->output.c_str());
                 napi_value message;
                 napi_create_string_utf8(env, job->error.c_str(), NAPI_AUTO_LENGTH, &message);
                 napi_create_error(env, nullptr, message, &result);

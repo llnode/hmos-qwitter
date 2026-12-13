@@ -1,6 +1,11 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { uiMaterial } from '@kit.ArkUI';
+import { DEFAULT_FEED_DENSITY, FeedDensity, normalizeFeedDensity } from '../core/FeedDensityPolicy';
+import { notifyLocalAppSettingsChanged } from '../core/SoftBusSettingsCodec';
+import { VPS_BRIDGE_ROUTE } from './BridgePreferences';
+import { QID_PUSH_ROUTE } from './QmartFeedbackConfig';
+import { VPS_INSTALLER_ROUTE, VPS_UPGRADE_DOMAIN_ROUTE } from '../core/VpsDeployService';
 
 const STORE: string = 'qyx-appearance';
 export const APPEARANCE_ROUTE: string = '/qwitter/appearance';
@@ -11,7 +16,8 @@ export const TERMS_ROUTE: string = '/qwitter/terms';
 
 export function isLocalSettingsRoute(route: string): boolean {
   return route === APPEARANCE_ROUTE || route === LANGUAGE_ROUTE || route === MEDIA_ROUTE ||
-    route === PRIVACY_ROUTE || route === TERMS_ROUTE;
+    route === PRIVACY_ROUTE || route === TERMS_ROUTE || route === VPS_BRIDGE_ROUTE ||
+    route === QID_PUSH_ROUTE || route === VPS_INSTALLER_ROUTE || route === VPS_UPGRADE_DOMAIN_ROUTE;
 }
 export const TAB_MATERIAL_STYLES: uiMaterial.ImmersiveStyle[] = [
   uiMaterial.ImmersiveStyle.ULTRA_THIN,
@@ -70,11 +76,11 @@ function accentLuminance(rgb: number): number {
     0.7152 * linearChannel((rgb >> 8) & 255) + 0.0722 * linearChannel(rgb & 255);
 }
 
-// Text and icons on an accent fill. White whenever it reaches 3:1 contrast (WCAG minimum for large text and UI
-// controls), black otherwise. The previous midpoint rule chose black for most accents, including the default blue.
+// Text and icons on an accent fill. Require >= 3.5:1 contrast for white text so bright yellow/lime/amber/cyan
+// buttons switch cleanly to dark ink while preserving white ink on default blue (#1685C7) and tech blue (#007DFF).
 export function accentForeground(color: string): ResourceColor {
   const luminance = accentLuminance(parseInt(color.slice(1), 16));
-  return 1.05 / (luminance + 0.05) >= 3 ? Color.White : Color.Black;
+  return 1.05 / (luminance + 0.05) >= 3.5 ? Color.White : Color.Black;
 }
 
 export function updateAccentInk(dark: boolean): void {
@@ -101,6 +107,7 @@ export function initializeAppearancePreferences(context: common.UIAbilityContext
   let showLabels = false;
   let gripAware = false;
   let accent = DEFAULT_ACCENT;
+  let feedDensity: FeedDensity = DEFAULT_FEED_DENSITY;
   try {
     const store = preferences.getPreferencesSync(context, { name: STORE });
     const value = store.getSync('tabMaterial', index);
@@ -111,12 +118,15 @@ export function initializeAppearancePreferences(context: common.UIAbilityContext
     gripAware = store.getSync('composeGripAware', false) === true;
     const savedAccent = store.getSync('accent', accent);
     if (typeof savedAccent === 'string' && validAccent(savedAccent)) accent = savedAccent;
+    const savedDensity = store.getSync('feedDensity', feedDensity);
+    if (typeof savedDensity === 'string') feedDensity = normalizeFeedDensity(savedDensity);
   } catch (_) {}
   AppStorage.setOrCreate('qyxTabMaterial', index);
   AppStorage.setOrCreate('qyxTabHeight', height);
   AppStorage.setOrCreate('qyxTabLabels', showLabels);
   AppStorage.setOrCreate('qyxComposeGripAware', gripAware);
   AppStorage.setOrCreate('qyxAccent', accent);
+  AppStorage.setOrCreate('qyxFeedDensity', feedDensity);
   updateAccentInk(AppStorage.get<boolean>('qyxAccentDark') === true);
 }
 
@@ -125,6 +135,7 @@ export async function saveComposeGrip(context: common.UIAbilityContext, enabled:
   await store.put('composeGripAware', enabled);
   await store.flush();
   AppStorage.setOrCreate('qyxComposeGripAware', enabled);
+  notifyLocalAppSettingsChanged('composeGripAware');
 }
 
 export async function saveAccent(context: common.UIAbilityContext, color: string): Promise<void> {
@@ -134,6 +145,7 @@ export async function saveAccent(context: common.UIAbilityContext, color: string
   await store.flush();
   AppStorage.setOrCreate('qyxAccent', color);
   updateAccentInk(AppStorage.get<boolean>('qyxAccentDark') === true);
+  notifyLocalAppSettingsChanged('accent');
 }
 
 export async function saveTabLayout(context: common.UIAbilityContext, height: number, showLabels: boolean): Promise<void> {
@@ -144,6 +156,7 @@ export async function saveTabLayout(context: common.UIAbilityContext, height: nu
   await store.flush();
   AppStorage.setOrCreate('qyxTabHeight', height);
   AppStorage.setOrCreate('qyxTabLabels', showLabels);
+  notifyLocalAppSettingsChanged('tabLayout');
 }
 
 export async function saveTabMaterial(context: common.UIAbilityContext, index: number): Promise<void> {
@@ -152,4 +165,14 @@ export async function saveTabMaterial(context: common.UIAbilityContext, index: n
   await store.put('tabMaterial', index);
   await store.flush();
   AppStorage.setOrCreate('qyxTabMaterial', index);
+  notifyLocalAppSettingsChanged('tabMaterial');
+}
+
+export async function saveFeedDensity(context: common.UIAbilityContext, density: FeedDensity): Promise<void> {
+  const normalized = normalizeFeedDensity(density);
+  const store = await preferences.getPreferences(context, { name: STORE });
+  await store.put('feedDensity', normalized);
+  await store.flush();
+  AppStorage.setOrCreate('qyxFeedDensity', normalized);
+  notifyLocalAppSettingsChanged('feedDensity');
 }

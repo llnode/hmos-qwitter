@@ -147,15 +147,29 @@ export class SessionReset {
     await store.flush();
   }
 
-  async clear(controller: webview.WebviewController): Promise<void> {
+  async clear(controller?: webview.WebviewController): Promise<void> {
     const store = this.store;
     if (!store) throw new Error('Session storage unavailable');
-    await webview.WebCookieManager.clearAllCookies();
-    webview.WebStorage.deleteAllData();
-    controller.removeCache(true);
-    controller.clearHistory();
-    await webview.WebCookieManager.saveCookieAsync();
-    this.forgetHome();
+    try {
+      await webview.WebCookieManager.clearAllCookies();
+    } catch (_) {}
+    try {
+      webview.WebStorage.deleteAllData();
+    } catch (_) {}
+    if (controller) {
+      try {
+        controller.removeCache(true);
+      } catch (_) {}
+      try {
+        controller.clearHistory();
+      } catch (_) {}
+    }
+    try {
+      await webview.WebCookieManager.saveCookieAsync();
+    } catch (_) {}
+    try {
+      this.forgetHome();
+    } catch (_) {}
     await store.delete(RESET);
     await store.flush();
   }

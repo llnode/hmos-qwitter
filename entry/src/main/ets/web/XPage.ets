@@ -1,7 +1,7 @@
 import { decodeDiscovery, DiscoverySection } from './Discovery';
 import { webview } from '@kit.ArkWeb';
 import { decodeInbox, InboxPage } from './InboxPage';
-import { isAudioVideoSource, videoSourceOrder } from './VideoQuality';
+import { isAudioVideoSource, unwrapVideoTargetUrl, videoSourceOrder } from './VideoQuality';
 
 export const X_ORIGIN: string = 'https://x.com';
 export const X_LOGIN: string = X_ORIGIN + '/i/flow/login';
@@ -125,6 +125,7 @@ export class QuotedPost {
   avatar: string = '';
   time: string = '';
   body: string = '';
+  truncated?: boolean;
   bodyLinks?: PostBodyLink[];
   photo: string = '';
   video: boolean = false;
@@ -140,6 +141,7 @@ export class Post {
   avatar: string = '';
   time: string = '';
   body: string = '';
+  truncated?: boolean;
   bodyLinks?: PostBodyLink[];
   translation: string = '';
   translationLanguage: string = '';
@@ -175,12 +177,17 @@ export interface PostLikeState {
 }
 
 export class Profile {
+  userId: string = '';
   handle: string = '';
   name: string = '';
   bio: string = '';
   avatar: string = '';
   banner: string = '';
   verified: boolean = false;
+  isFollowing: boolean = false;
+  followedBy: boolean = false;
+  isMuting: boolean = false;
+  isBlocking: boolean = false;
   location: string = '';
   website: string = '';
   websiteUrl: string = '';
@@ -225,6 +232,7 @@ export class Snapshot {
   discovery: DiscoverySection[] = [];
   pageTabs: PageTab[] = [];
   pageTabsProbe: string = '';
+  detailDiag: string = '';
 }
 
 export function isXUrl(url: string): boolean {
@@ -251,7 +259,7 @@ export function isXLoginUrl(url: string): boolean {
     /^\/account\/(?:access|login[-_][a-z_]+|begin_password_reset|confirm_email)(?:\/|$)/.test(path);
 }
 
-export function decodeSnapshot(raw: string, postLimit: number = 32, maxLength: number = 1100000): Snapshot | undefined {
+export function decodeSnapshot(raw: string, postLimit: number = 64, maxLength: number = 2200000): Snapshot | undefined {
   if (!raw || raw === '""' || raw.length > maxLength) return undefined;
   const json: string = raw.startsWith('"') ? JSON.parse(raw) as string : raw;
   const snapshot: Snapshot = JSON.parse(json) as Snapshot;
@@ -264,6 +272,8 @@ export function decodeSnapshot(raw: string, postLimit: number = 32, maxLength: n
   snapshot.pageTabs = decodePageTabs(snapshot.pageTabs);
   snapshot.pageTabsProbe = typeof snapshot.pageTabsProbe === 'string' ?
     snapshot.pageTabsProbe.replace(/[^\x20-\x7e]/g, '').slice(0, 200) : '';
+  snapshot.detailDiag = typeof snapshot.detailDiag === 'string' ?
+    snapshot.detailDiag.replace(/[^\x20-\x7e]/g, '').slice(0, 240) : '';
   // The web result is untrusted. These fields can initiate navigation and image requests.
   snapshot.ownHandle = validHandle(snapshot.ownHandle) ? snapshot.ownHandle : '';
   snapshot.ownName = typeof snapshot.ownName === 'string' ? snapshot.ownName.slice(0, 80) : '';
@@ -377,19 +387,29 @@ function videoPosterUrl(src: string): string {
     /^https:\/\/pbs\.twimg\.com\/(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb|media)\//.test(src) ? src : '';
 }
 
-export function imageAtSize(src: string, size: string = 'orig'): string {
+function applyImageSizeDirect(src: string, size: string): string {
   if (!mediaUrl(src, 'media') && !videoPosterUrl(src)) return src;
   const clean = src.replace(/:(?:orig|large|medium|small|thumb)(?=\?|$)/, '');
   if (/[?&]name=/.test(clean)) return clean.replace(/([?&]name=)[^&#]*/, (_match: string, prefix: string) => prefix + size);
   return clean + (clean.includes('?') ? '&' : '?') + 'name=' + size;
 }
 
+export function imageAtSize(src: string, size: string = 'orig'): string {
+  const inner = unwrapVideoTargetUrl(src);
+  if (inner !== src) {
+    const sizedInner = applyImageSizeDirect(inner, size);
+    if (sizedInner === inner) return src;
+    return src.replace(/([?&]url=)[^&]*/i, '$1' + encodeURIComponent(sizedInner));
+  }
+  return applyImageSizeDirect(src, size);
+}
+
 export function videoDimensions(src: string): RegExpMatchArray | null {
-  return src.match(/\/(\d{2,5})x(\d{2,5})\//);
+  return unwrapVideoTargetUrl(src).match(/\/(\d{2,5})x(\d{2,5})\//);
 }
 
 export function videoPosterKey(poster: string): string {
-  return poster.match(/\/(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\/([\w-]+)/)?.[1] || '';
+  return unwrapVideoTargetUrl(poster).match(/\/(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\/([\w-]+)/)?.[1] || '';
 }
 
 export function matchesVideoAsset(source: string, key: string): boolean {

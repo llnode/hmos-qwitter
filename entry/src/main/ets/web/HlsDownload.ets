@@ -4,16 +4,62 @@ import { url, util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { remux } from 'libqwitter_media.so';
 import { hlsAudioPath, highestHlsVariant, hlsLines, hlsParts } from './HlsPlaylist';
-import { matchingHlsAudio } from './VideoQuality';
+import { matchingHlsAudio, selectHlsResolution, unwrapVideoTargetUrl } from './VideoQuality';
 import { VIDEO_CDN, VideoWebSource } from './VideoWebSource';
+import {
+  BRIDGE_URL_KEY,
+  extractBridgeProxyTarget,
+  isTrustedBridgeMediaProxyUrl,
+  normalizeBridgeUrl,
+  rewrapBridgeMediaUrl
+} from '../data/BridgePreferences';
 
 const PLAYLIST_LIMIT: number = 2 * 1024 * 1024;
 const RANGE_SIZE: number = 4 * 1024 * 1024;
+const HLS_PROXY_HOSTS: string[] = ['video.twimg.com', 'pbs.twimg.com'];
+
+function currentBridgeBase(): string {
+  try {
+    return normalizeBridgeUrl(AppStorage.get<string>(BRIDGE_URL_KEY) || '');
+  } catch (_) {
+    return '';
+  }
+}
 
 function remote(path: string, base: string): string {
+  const innerBase = extractBridgeProxyTarget(base);
+  const bridgeBase = currentBridgeBase();
+  if (innerBase) {
+    let resolved = '';
+    if (path.startsWith('/api/v1/media/proxy?') || path.startsWith('http://') || path.startsWith('https://')) {
+      const candidate = url.URL.parseURL(path, base).href;
+      if (extractBridgeProxyTarget(candidate)) {
+        resolved = candidate;
+      } else if (candidate.startsWith(VIDEO_CDN + '/')) {
+        resolved = rewrapBridgeMediaUrl(base, candidate);
+      } else {
+        resolved = candidate;
+      }
+    } else {
+      const innerAbs = url.URL.parseURL(path, innerBase);
+      if (innerAbs.origin !== VIDEO_CDN || innerAbs.username || innerAbs.password) {
+        throw new Error('Invalid video CDN URL');
+      }
+      resolved = rewrapBridgeMediaUrl(base, innerAbs.href);
+    }
+    if (!bridgeBase || !isTrustedBridgeMediaProxyUrl(resolved, bridgeBase, HLS_PROXY_HOSTS)) {
+      throw new Error('Invalid video CDN URL');
+    }
+    return resolved;
+  }
   const address = url.URL.parseURL(path, base);
-  if (address.origin !== VIDEO_CDN || address.username || address.password) throw new Error('Invalid video CDN URL');
-  return address.href;
+  if (address.origin === VIDEO_CDN && !address.username && !address.password) {
+    return address.href;
+  }
+  if (bridgeBase && isTrustedBridgeMediaProxyUrl(address.href, bridgeBase, HLS_PROXY_HOSTS)) {
+    return address.href;
+  }
+  throw new Error('Invalid video CDN URL');
 }
 
 function ensureActive(active: () => boolean): void {
@@ -108,9 +154,12 @@ export async function downloadVideoFile(context: common.UIAbilityContext, source
     ensureActive(active);
     if (!web.available) throw new Error('Video download channel unavailable');
     const address = remote(source, source);
-    if (/\.m3u8(?:\?|$)/i.test(address)) {
+    if (/\.m3u8(?:\?|$)/i.test(unwrapVideoTargetUrl(address))) {
       const lines = await playlist(web, address, group);
-      const variant = highestHlsVariant(lines);
+      // Strip silent video-only HLS variants (same policy as VideoRelayServer) before picking highest quality.
+      const filteredLines = selectHlsResolution(lines, '');
+      const candidateLines = filteredLines.some((l: string) => l.startsWith('#EXT-X-STREAM-INF:')) ? filteredLines : lines;
+      const variant = highestHlsVariant(candidateLines);
       const videoSource = variant ? remote(variant.path, address) : address;
       const audioReference = variant ? hlsAudioPath(lines, variant.audioGroup) : '';
       const audioSource = audioReference ? remote(audioReference, address) : matchingHlsAudio(videoSource, sources);

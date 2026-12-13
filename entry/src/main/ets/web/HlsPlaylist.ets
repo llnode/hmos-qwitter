@@ -12,7 +12,7 @@ export interface HlsPart {
 }
 
 function attribute(line: string, key: string): string {
-  return new RegExp('(?:^|,)' + key + '=(?:"([^"]*)"|([^,]*))').exec(line.slice(line.indexOf(':') + 1))
+  return new RegExp('(?:^|,)\\s*' + key + '=(?:"([^"]*)"|([^,]*))').exec(line.slice(line.indexOf(':') + 1))
     ?.slice(1).find((value: string) => value !== undefined) || '';
 }
 
@@ -68,10 +68,13 @@ export function hlsParts(lines: string[]): HlsPart[] {
       throw new Error('Encrypted video is unsupported');
     }
     if (line.startsWith('#EXT-X-MAP:')) {
-      if (parts.length) throw new Error('Video initialization changed');
       const path = attribute(line, 'URI');
       if (!path) throw new Error('Missing video initialization');
-      parts.push(part(path, attribute(line, 'BYTERANGE')));
+      const mapPart = part(path, attribute(line, 'BYTERANGE'));
+      const last = parts.length ? parts[parts.length - 1] : undefined;
+      if (!last || last.path !== mapPart.path || last.range !== mapPart.range) {
+        parts.push(mapPart);
+      }
     } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
       range = line.slice(17);
     } else if (line && !line.startsWith('#')) {

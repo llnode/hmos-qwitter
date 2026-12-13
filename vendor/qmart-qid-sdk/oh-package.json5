@@ -1,0 +1,9 @@
+{
+  "name": "@qmart/qid-sdk",
+  "version": "1.0.0",
+  "description": "QID HarmonyOS unified OIDC + PKCE SDK with optional Qmart one-tap Broker SSO, automatic refresh rotation, offline RS256 entitlement_jwt verification, and Capability Gates.",
+  "main": "Index.ets",
+  "author": "Q Studio / QID",
+  "license": "MIT",
+  "dependencies": {}
+}

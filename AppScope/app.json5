@@ -1,59 +1,127 @@
 {
   "app": {
     "bundleName": "com.cex.qwitter",
-    "vendor": "Qwitter",
-    "versionCode": 255,
-    "versionName": "0.4.102",
+    "vendor": "CEX LIMITED",
+    "versionCode": 297,
+    "versionName": "1.0.40",
     "icon": "$media:app_icon",
     "label": "$string:app_name",
     "alternateIcons": [
       {
-        "name": "qwitter_twitter_blue",
-        "icon": "$media:app_icon_twitter_blue"
+        "name": "qwitter_lg_01_01",
+        "icon": "$media:app_icon_lg_01_01"
       },
       {
-        "name": "qwitter_sky",
-        "icon": "$media:app_icon_sky"
+        "name": "qwitter_lg_01_02",
+        "icon": "$media:app_icon_lg_01_02"
       },
       {
-        "name": "qwitter_midnight",
-        "icon": "$media:app_icon_midnight"
+        "name": "qwitter_lg_01_04",
+        "icon": "$media:app_icon_lg_01_04"
       },
       {
-        "name": "qwitter_jade",
-        "icon": "$media:app_icon_jade"
+        "name": "qwitter_lg_01_05",
+        "icon": "$media:app_icon_lg_01_05"
       },
       {
-        "name": "qwitter_matcha",
-        "icon": "$media:app_icon_matcha"
+        "name": "qwitter_lg_01_06",
+        "icon": "$media:app_icon_lg_01_06"
       },
       {
-        "name": "qwitter_lavender",
-        "icon": "$media:app_icon_lavender"
+        "name": "qwitter_lg_04_01",
+        "icon": "$media:app_icon_lg_04_01"
       },
       {
-        "name": "qwitter_coral",
-        "icon": "$media:app_icon_coral"
+        "name": "qwitter_lg_04_02",
+        "icon": "$media:app_icon_lg_04_02"
       },
       {
-        "name": "qwitter_amber",
-        "icon": "$media:app_icon_amber"
+        "name": "qwitter_lg_04_03",
+        "icon": "$media:app_icon_lg_04_03"
       },
       {
-        "name": "qwitter_plum",
-        "icon": "$media:app_icon_plum"
+        "name": "qwitter_lg_04_04",
+        "icon": "$media:app_icon_lg_04_04"
       },
       {
-        "name": "qwitter_silver",
-        "icon": "$media:app_icon_silver"
+        "name": "qwitter_lg_04_05",
+        "icon": "$media:app_icon_lg_04_05"
       },
       {
-        "name": "qwitter_ink",
-        "icon": "$media:app_icon_ink"
+        "name": "qwitter_lg_04_06",
+        "icon": "$media:app_icon_lg_04_06"
       },
       {
-        "name": "qwitter_ivory",
-        "icon": "$media:app_icon_ivory"
+        "name": "qwitter_lg_02_01",
+        "icon": "$media:app_icon_lg_02_01"
+      },
+      {
+        "name": "qwitter_lg_02_02",
+        "icon": "$media:app_icon_lg_02_02"
+      },
+      {
+        "name": "qwitter_lg_02_03",
+        "icon": "$media:app_icon_lg_02_03"
+      },
+      {
+        "name": "qwitter_lg_02_04",
+        "icon": "$media:app_icon_lg_02_04"
+      },
+      {
+        "name": "qwitter_lg_02_05",
+        "icon": "$media:app_icon_lg_02_05"
+      },
+      {
+        "name": "qwitter_lg_02_06",
+        "icon": "$media:app_icon_lg_02_06"
+      },
+      {
+        "name": "qwitter_lg_03_01",
+        "icon": "$media:app_icon_lg_03_01"
+      },
+      {
+        "name": "qwitter_lg_03_02",
+        "icon": "$media:app_icon_lg_03_02"
+      },
+      {
+        "name": "qwitter_lg_03_03",
+        "icon": "$media:app_icon_lg_03_03"
+      },
+      {
+        "name": "qwitter_lg_03_04",
+        "icon": "$media:app_icon_lg_03_04"
+      },
+      {
+        "name": "qwitter_lg_03_05",
+        "icon": "$media:app_icon_lg_03_05"
+      },
+      {
+        "name": "qwitter_lg_03_06",
+        "icon": "$media:app_icon_lg_03_06"
+      },
+      {
+        "name": "qwitter_lg_05_01",
+        "icon": "$media:app_icon_lg_05_01"
+      },
+      {
+        "name": "qwitter_lg_05_02",
+        "icon": "$media:app_icon_lg_05_02"
+      },
+      {
+        "name": "qwitter_lg_05_03",
+        "icon": "$media:app_icon_lg_05_03"
+      },
+      {
+        "name": "qwitter_lg_05_04",
+        "icon": "$media:app_icon_lg_05_04"
+      },
+      {
+        "name": "qwitter_lg_05_05",
+        "icon": "$media:app_icon_lg_05_05"
+      },
+      {
+        "name": "qwitter_lg_05_06",
+        "icon": "$media:app_icon_lg_05_06"
       }
     ]
   }

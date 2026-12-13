@@ -23,13 +23,14 @@ export interface PostUpload {
   size: number;
 }
 
-export async function selectPostAttachments(): Promise<PostAttachment[]> {
+export async function selectPostAttachments(maxCount: number = 4): Promise<PostAttachment[]> {
+  const limit = Math.max(1, Math.min(4, Math.floor(maxCount)));
   const options = new photoAccessHelper.PhotoSelectOptions();
   options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE;
-  options.maxSelectNumber = 4;
+  options.maxSelectNumber = limit;
   const result = await new photoAccessHelper.PhotoViewPicker().select(options);
   const attachments: PostAttachment[] = [];
-  for (const uri of result.photoUris.slice(0, options.maxSelectNumber)) {
+  for (const uri of result.photoUris.slice(0, limit)) {
     const name = new fileUri.FileUri(uri).name;
     const ext = name.split('.').pop()?.toLowerCase() || '';
     const type = FORMATS.get(ext);
@@ -48,9 +49,9 @@ export async function selectPostAttachments(): Promise<PostAttachment[]> {
 
 export class PostMediaBridge {
   private readonly sources: Map<string, PostAttachment> = new Map();
-  private readonly openFiles: fileIo.File[] = [];
 
   prepare(attachments: PostAttachment[]): PostUpload[] {
+    this.sources.clear();
     const key = util.generateRandomUUID();
     return attachments.map((item: PostAttachment, index: number): PostUpload => {
       const url = MEDIA_PREFIX + key + '/' + index.toString();
@@ -65,29 +66,34 @@ export class PostMediaBridge {
     const response = new WebResourceResponse();
     const source = this.sources.get(url);
     if (source && !request.isMainFrame() && request.getRequestMethod() === 'GET') {
+      let opened: fileIo.File | undefined = undefined;
       try {
-        const file = fileIo.openSync(source.uri, fileIo.OpenMode.READ_ONLY);
-        this.openFiles.push(file);
+        opened = fileIo.openSync(source.uri, fileIo.OpenMode.READ_ONLY);
         response.setResponseMimeType(source.type);
         response.setResponseHeader([{ headerKey: 'Cache-Control', headerValue: 'no-store' },
           { headerKey: 'Content-Length', headerValue: source.size.toString() }]);
-        response.setResponseData(file.fd);
+        // ArkWeb assumes ownership of the numeric fd passed to setResponseData(fd) and closes it after streaming.
+        response.setResponseData(opened.fd);
+        opened = undefined;
         response.setResponseCode(200);
         response.setReasonMessage('OK');
+        response.setResponseIsReady(true);
         return response;
-      } catch (_) {}
+      } catch (_) {
+        if (opened) {
+          try { fileIo.closeSync(opened); } catch (_) {}
+        }
+      }
     }
     response.setResponseMimeType('text/plain');
     response.setResponseData('');
     response.setResponseCode(404);
     response.setReasonMessage('Not Found');
+    response.setResponseIsReady(true);
     return response;
   }
 
   clear(): void {
     this.sources.clear();
-    for (const file of this.openFiles.splice(0)) {
-      try { fileIo.closeSync(file); } catch (_) {}
-    }
   }
 }

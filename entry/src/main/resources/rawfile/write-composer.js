@@ -75,15 +75,37 @@
     Array.from(dialog.querySelectorAll(postEditorSelector)).some(visible)) : [];
   const scopes = reply ? dialogs : postDialogs.length ? postDialogs : [document];
   if (chat) {
-    for (const frame of document.querySelectorAll('iframe')) {
-      try { if (frame.contentDocument) scopes.push(frame.contentDocument); } catch (_) {}
-    }
-    for (const host of document.querySelectorAll('[id*="chat" i], [data-testid*="chat" i]')) {
-      if (host.shadowRoot) scopes.push(host.shadowRoot);
-    }
+    // Bounded recursive walk across iframes and shadow roots (matches read-inbox.js).
+    const seenScopes = new Set(scopes);
+    const collectChatScopes = (root) => {
+      if (!root || scopes.length >= 24) return;
+      try {
+        for (const frame of root.querySelectorAll('iframe')) {
+          if (scopes.length >= 24) break;
+          try {
+            const doc = frame.contentDocument;
+            if (doc && !seenScopes.has(doc)) {
+              seenScopes.add(doc);
+              scopes.push(doc);
+              collectChatScopes(doc);
+            }
+          } catch (_) {}
+        }
+        for (const el of root.querySelectorAll('*')) {
+          if (scopes.length >= 24) break;
+          if (el.shadowRoot && !seenScopes.has(el.shadowRoot)) {
+            seenScopes.add(el.shadowRoot);
+            scopes.push(el.shadowRoot);
+            collectChatScopes(el.shadowRoot);
+          }
+        }
+      } catch (_) {}
+    };
+    collectChatScopes(document);
   }
+  const chatLogSelector = '[role="log"], [data-testid="DmScrollerContainer"], [data-testid="messageEntry"], [data-testid="dmMessageEntry"]';
   const editors = scopes.flatMap((scope) => {
-    if (chat && !scope.querySelector('[role="log"]')) return [];
+    if (chat && !scope.querySelector(chatLogSelector + ', [data-testid="dmComposerTextInput"]')) return [];
     const selector = chat ? 'textarea, [data-testid="dmComposerTextInput"][contenteditable="true"], ' +
       '[contenteditable="true"][role="textbox"], [contenteditable="true"][data-lexical-editor]' :
       reply ? replyEditorSelector : postEditorSelector;
@@ -263,9 +285,10 @@
   };
 
   const matchingMessages = () => {
-    const log = editor?.getRootNode().querySelector('[role="log"]');
-    if (!log) return 0;
-    return Array.from(log.querySelectorAll('article, [role="article"], [data-message-id], [role="listitem"]')).filter((node) => {
+    const rootNode = editor?.getRootNode();
+    const log = rootNode?.querySelector('[role="log"], [data-testid="DmScrollerContainer"]') || rootNode;
+    if (!log || typeof log.querySelectorAll !== 'function') return 0;
+    return Array.from(log.querySelectorAll('article, [role="article"], [data-message-id], [data-testid="messageEntry"], [data-testid="dmMessageEntry"], [role="listitem"]')).filter((node) => {
       if (node.getAttribute('data-outgoing') === 'false' || node.getAttribute('data-is-sent') === 'false') return false;
       const body = node.querySelector('[data-message-text], [data-testid="message-text"], [data-testid="messageText"]');
       const value = valueOf(body || node);

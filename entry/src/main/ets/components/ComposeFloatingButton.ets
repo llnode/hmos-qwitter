@@ -7,6 +7,7 @@ import { DEFAULT_ACCENT, DEFAULT_TAB_HEIGHT, DEFAULT_TAB_MATERIAL, TAB_MATERIAL_
 @Component
 export struct ComposeFloatingButton {
   @Prop label: string = '';
+  @Prop bottomOffset: number = 0;
   @Prop @Watch('updateGripTracking') trackGrip: boolean = false;
   @StorageProp('qyxComposeGripAware') @Watch('updateGripTracking') private gripAware: boolean = false;
   @StorageProp('qyxTabHeight') private diameter: number = DEFAULT_TAB_HEIGHT;
@@ -38,11 +39,19 @@ export struct ComposeFloatingButton {
     const enabled = this.mounted && this.trackGrip && this.gripAware;
     if (enabled === this.tracking) return;
     try {
-      if (enabled) motion.on('holdingHandChanged', this.holdingChanged);
-      else motion.off('holdingHandChanged', this.holdingChanged);
-      this.tracking = enabled;
-      if (enabled) this.seedGripPosition();
+      if (enabled) {
+        motion.on('holdingHandChanged', this.holdingChanged);
+        this.tracking = true;
+        this.seedGripPosition();
+      } else {
+        try {
+          motion.off('holdingHandChanged', this.holdingChanged);
+        } finally {
+          this.tracking = false;
+        }
+      }
     } catch (error) {
+      if (!enabled) this.tracking = false;
       hilog.warn(0x0000, 'QwitterGrip', 'Holding hand subscription failed: %{public}d', (error as BusinessError).code);
     }
   }
@@ -53,6 +62,26 @@ export struct ComposeFloatingButton {
       if (status === motion.OperatingHandStatus.LEFT_HAND_OPERATED) this.leftHand = true;
       else if (status === motion.OperatingHandStatus.RIGHT_HAND_OPERATED) this.leftHand = false;
     } catch (_) {}
+  }
+
+  private cachedMaterialKey: string = '';
+  private cachedMaterial: uiMaterial.ImmersiveMaterial | null = null;
+
+  private buttonMaterial(): uiMaterial.ImmersiveMaterial {
+    const idx = Math.max(0, Math.min(this.materialIndex, TAB_MATERIAL_STYLES.length - 1));
+    const key = idx.toString() + ':' + this.accent;
+    if (this.cachedMaterial && this.cachedMaterialKey === key) {
+      return this.cachedMaterial;
+    }
+    this.cachedMaterialKey = key;
+    this.cachedMaterial = new uiMaterial.ImmersiveMaterial({
+      style: TAB_MATERIAL_STYLES[idx],
+      materialColor: Color.Transparent,
+      interactive: true,
+      applyShadow: false,
+      lightEffect: { color: this.accent }
+    });
+    return this.cachedMaterial;
   }
 
   @Builder
@@ -71,10 +100,7 @@ export struct ComposeFloatingButton {
         .barFloatingStyle({
           barWidth: { smallBarWidth: this.diameter, mediumBarWidth: this.diameter, largeBarWidth: this.diameter },
           barSideMargin: 0, barBottomMargin: 0, maskHeight: 0, maskColor: Color.Transparent,
-          systemMaterial: new uiMaterial.ImmersiveMaterial({
-            style: TAB_MATERIAL_STYLES[this.materialIndex], materialColor: Color.Transparent,
-            interactive: true, applyShadow: false, lightEffect: { color: this.accent }
-          }),
+          systemMaterial: this.buttonMaterial(),
           adaptToHandedness: false
         })
         .onContentWillChange(() => false).onTabBarClick(() => this.onOpen())
@@ -84,13 +110,16 @@ export struct ComposeFloatingButton {
         .fillColor(this.accentInk).draggable(false).hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
     }.width(this.diameter).height(this.diameter)
       .clipShape(new CircleShape({ width: this.diameter, height: this.diameter }))
+      .hitTestBehavior(HitTestMode.Default)
   }
 
   build() {
     Row() {
       this.button()
     }.width('100%').height(this.diameter).padding({ left: 13, right: 13 })
+      .margin({ bottom: this.bottomOffset })
       .justifyContent(this.gripAware && this.leftHand ? FlexAlign.Start : FlexAlign.End)
-      .hitTestBehavior(HitTestMode.Transparent)
+      // HitTestMode.None ignores empty horizontal strip while keeping child button() clickable.
+      .hitTestBehavior(HitTestMode.None)
   }
 }

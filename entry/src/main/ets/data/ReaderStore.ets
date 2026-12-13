@@ -55,6 +55,7 @@ const SIDEBAR_ENTRIES: SidebarEntry[] = [
 
 export class ReaderStore {
   private db?: rdb.RdbStore;
+  private openPromise?: Promise<void>;
   private owner: string = '';
   private revision: number = 0;
   private homeCount: number[] = [0, 0];
@@ -71,36 +72,45 @@ export class ReaderStore {
 
   async open(context: common.UIAbilityContext): Promise<void> {
     if (this.db) return;
-    const db = await rdb.getRdbStore(context, {
-      name: DB_NAME,
-      securityLevel: rdb.SecurityLevel.S2,
-      encrypt: true
+    if (this.openPromise) {
+      await this.openPromise;
+      return;
+    }
+    this.openPromise = (async () => {
+      const db = await rdb.getRdbStore(context, {
+        name: DB_NAME,
+        securityLevel: rdb.SecurityLevel.S2,
+        encrypt: true
+      });
+      await db.executeSql('CREATE TABLE IF NOT EXISTS reader_feed (' +
+        'owner TEXT NOT NULL, tab INTEGER NOT NULL, position INTEGER NOT NULL, post TEXT NOT NULL, ' +
+        'PRIMARY KEY(owner, tab, position))');
+      await db.executeSql('CREATE TABLE IF NOT EXISTS reader_document (' +
+        'owner TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, saved INTEGER NOT NULL, payload TEXT NOT NULL, ' +
+        'PRIMARY KEY(owner, kind, key))');
+      await db.executeSql('CREATE TABLE IF NOT EXISTS reader_post (' +
+        'owner TEXT NOT NULL, id TEXT NOT NULL, saved INTEGER NOT NULL, quality INTEGER NOT NULL, ' +
+        'payload TEXT NOT NULL, PRIMARY KEY(owner, id))');
+      await db.executeSql('CREATE INDEX IF NOT EXISTS reader_post_age ON reader_post(owner, saved DESC)');
+      await db.executeSql('CREATE TRIGGER IF NOT EXISTS reader_keep_full_post BEFORE INSERT ON reader_post ' +
+        'WHEN EXISTS (SELECT 1 FROM reader_post WHERE owner = NEW.owner AND id = NEW.id AND quality > NEW.quality ' +
+        'AND saved >= NEW.saved - 43200000) BEGIN SELECT RAISE(IGNORE); END');
+      await db.executeSql('CREATE TABLE IF NOT EXISTS reader_reply (' +
+        'owner TEXT NOT NULL, root TEXT NOT NULL, position INTEGER NOT NULL, parent TEXT NOT NULL, post TEXT NOT NULL, ' +
+        'PRIMARY KEY(owner, root, position))');
+      await db.executeSql('CREATE TABLE IF NOT EXISTS reader_library (' +
+        'owner TEXT NOT NULL, key TEXT NOT NULL, position INTEGER NOT NULL, post TEXT NOT NULL, ' +
+        'PRIMARY KEY(owner, key, position))');
+      await db.executeSql('CREATE TABLE IF NOT EXISTS reader_browsing (' +
+        'owner TEXT NOT NULL, id TEXT NOT NULL, viewed INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(owner, id))');
+      await db.executeSql('CREATE INDEX IF NOT EXISTS reader_browsing_age ON reader_browsing(owner, viewed DESC)');
+      await db.executeSql('CREATE TABLE IF NOT EXISTS reader_account (' +
+        'handle TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, avatar TEXT NOT NULL, seen INTEGER NOT NULL)');
+      this.db = db;
+    })().finally(() => {
+      if (!this.db) this.openPromise = undefined;
     });
-    await db.executeSql('CREATE TABLE IF NOT EXISTS reader_feed (' +
-      'owner TEXT NOT NULL, tab INTEGER NOT NULL, position INTEGER NOT NULL, post TEXT NOT NULL, ' +
-      'PRIMARY KEY(owner, tab, position))');
-    await db.executeSql('CREATE TABLE IF NOT EXISTS reader_document (' +
-      'owner TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, saved INTEGER NOT NULL, payload TEXT NOT NULL, ' +
-      'PRIMARY KEY(owner, kind, key))');
-    await db.executeSql('CREATE TABLE IF NOT EXISTS reader_post (' +
-      'owner TEXT NOT NULL, id TEXT NOT NULL, saved INTEGER NOT NULL, quality INTEGER NOT NULL, ' +
-      'payload TEXT NOT NULL, PRIMARY KEY(owner, id))');
-    await db.executeSql('CREATE INDEX IF NOT EXISTS reader_post_age ON reader_post(owner, saved DESC)');
-    await db.executeSql('CREATE TRIGGER IF NOT EXISTS reader_keep_full_post BEFORE INSERT ON reader_post ' +
-      'WHEN EXISTS (SELECT 1 FROM reader_post WHERE owner = NEW.owner AND id = NEW.id AND quality > NEW.quality ' +
-      'AND saved >= NEW.saved - 43200000) BEGIN SELECT RAISE(IGNORE); END');
-    await db.executeSql('CREATE TABLE IF NOT EXISTS reader_reply (' +
-      'owner TEXT NOT NULL, root TEXT NOT NULL, position INTEGER NOT NULL, parent TEXT NOT NULL, post TEXT NOT NULL, ' +
-      'PRIMARY KEY(owner, root, position))');
-    await db.executeSql('CREATE TABLE IF NOT EXISTS reader_library (' +
-      'owner TEXT NOT NULL, key TEXT NOT NULL, position INTEGER NOT NULL, post TEXT NOT NULL, ' +
-      'PRIMARY KEY(owner, key, position))');
-    await db.executeSql('CREATE TABLE IF NOT EXISTS reader_browsing (' +
-      'owner TEXT NOT NULL, id TEXT NOT NULL, viewed INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(owner, id))');
-    await db.executeSql('CREATE INDEX IF NOT EXISTS reader_browsing_age ON reader_browsing(owner, viewed DESC)');
-    await db.executeSql('CREATE TABLE IF NOT EXISTS reader_account (' +
-      'handle TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, avatar TEXT NOT NULL, seen INTEGER NOT NULL)');
-    this.db = db;
+    await this.openPromise;
   }
 
   setAccount(handle: string): void {
@@ -792,10 +802,13 @@ export class ReaderStore {
     return '';
   }
 
-  saveSettings(handle: string, locale: string, route: string, page: SettingsPage): Promise<void> {
+  async saveSettings(handle: string, locale: string, route: string, page: SettingsPage): Promise<void> {
+    if (!this.db && this.openPromise) {
+      await this.openPromise.catch(() => {});
+    }
     const key = settingsCachePath(route);
     if (this.owner !== handle.toLowerCase() || !key ||
-      page.busy || page.signedOut || page.error || page.dialog) return Promise.resolve();
+      page.busy || page.signedOut || page.error || page.dialog) return;
     const cached = new SettingsPage();
     cached.route = route;
     cached.title = page.title;
@@ -814,15 +827,18 @@ export class ReaderStore {
       copy.disabled = row.disabled;
       return copy;
     }).filter((row: SettingRow) => row.kind !== 'link' || !!row.path);
-    if (!cached.rows.length) return Promise.resolve();
+    if (!cached.rows.length) return;
     const cacheKey = locale + ':' + key;
     this.recentSettings.delete(cacheKey);
     if (this.recentSettings.size >= 80) this.recentSettings.delete(Array.from(this.recentSettings.keys())[0]);
     this.recentSettings.set(cacheKey, cached);
-    return this.saveDocument('settings', cacheKey, JSON.stringify(cached), 180);
+    await this.saveDocument('settings', cacheKey, JSON.stringify(cached), 180);
   }
 
   async readSettings(handle: string, locale: string, route: string): Promise<SettingsPage | undefined> {
+    if (!this.db && this.openPromise) {
+      await this.openPromise.catch(() => {});
+    }
     const path = settingsCachePath(route);
     if (this.owner !== handle.toLowerCase() || !path) return undefined;
     const key = locale + ':' + path;

@@ -1,3 +1,6 @@
 {
-  "string": [{ "name": "app_name", "value": "Qwitter" }]
+  "string": [
+    { "name": "app_name", "value": "Qwitter" },
+    { "name": "reason_distributed_datasync", "value": "用于在登录同一 QID 的鸿蒙终端间通过软总线同步 Qwitter 应用设置" }
+  ]
 }

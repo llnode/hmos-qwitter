@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
+import { notifyLocalAppSettingsChanged } from '../core/SoftBusSettingsCodec';
 
 const STORE: string = 'qyx-media-quality';
 export const IMAGE_QUALITIES: string[] = ['orig', 'large', 'medium', 'small'];
@@ -26,4 +27,5 @@ export async function saveMediaQuality(context: common.UIAbilityContext, video: 
   await store.put(video ? 'video' : 'image', value);
   await store.flush();
   AppStorage.setOrCreate(video ? 'qyxVideoQuality' : 'qyxImageQuality', value);
+  notifyLocalAppSettingsChanged(video ? 'videoQuality' : 'imageQuality');
 }

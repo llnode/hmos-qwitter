@@ -26,9 +26,18 @@ export struct AccountMenu {
   onAddAccount: () => void = () => {};
   @State private accountsOpen: boolean = false;
 
+  private statText(raw: string, labelKey: string): string {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    if (/^[\d,.\s]+[KMB万亿]?$/i.test(trimmed)) {
+      return trimmed + ' ' + ui(labelKey, this.locale);
+    }
+    return trimmed;
+  }
+
   private otherAccounts(): KnownAccount[] {
     const current = this.handle.toLowerCase();
-    return this.accounts.filter((account: KnownAccount) => account.handle !== current);
+    return this.accounts.filter((account: KnownAccount) => account.handle.toLowerCase() !== current);
   }
 
   @Builder
@@ -42,15 +51,17 @@ export struct AccountMenu {
         }
         Text('@' + account.handle).fontSize(13).fontColor(MUTED).maxLines(1)
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      if (this.switching === account.handle) {
+      if (this.switching && this.switching.toLowerCase() === account.handle.toLowerCase()) {
         LoadingProgress().width(20).height(20)
-      } else if (account.handle === this.handle.toLowerCase()) {
+      } else if (account.handle.toLowerCase() === this.handle.toLowerCase()) {
         SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([INK])
       }
     }.width('100%').height(52)
       .accessibilityText(ui('切换到', this.locale) + ' @' + account.handle)
       .onClick(() => {
-        if (!this.switching) this.onSwitchAccount(account.handle);
+        if (!this.switching && account.handle.toLowerCase() !== this.handle.toLowerCase()) {
+          this.onSwitchAccount(account.handle);
+        }
       })
   }
 
@@ -127,11 +138,11 @@ export struct AccountMenu {
         if (this.handle) Text('@' + this.handle).fontSize(14).fontColor(MUTED).margin({ top: 4 })
         Row({ space: 10 }) {
           if (this.profile?.following) {
-            Text(this.profile.following).fontSize(13).fontColor(INK)
+            Text(this.statText(this.profile.following, '正在关注')).fontSize(13).fontColor(INK)
               .onClick(() => this.onWeb(ui('正在关注', this.locale), '/' + this.handle + '/following'))
           }
           if (this.profile?.followers) {
-            Text(this.profile.followers).fontSize(13).fontColor(INK)
+            Text(this.statText(this.profile.followers, '关注者')).fontSize(13).fontColor(INK)
               .onClick(() => this.onWeb(ui('关注者', this.locale), '/' + this.handle + '/followers'))
           }
         }.width('100%').margin({ top: 9, bottom: 13 })

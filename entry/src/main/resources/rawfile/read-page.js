@@ -10,7 +10,10 @@
     const chunks = [];
     const read = (node) => {
       if (node.nodeType === 3) { chunks.push(node.nodeValue); return; }
-      if (node.nodeType !== 1 || node.matches('[hidden], [aria-hidden="true"], script, style')) return;
+      if (node.nodeType !== 1 || node.matches('[hidden], [aria-hidden="true"], script, style, [data-testid="tweet-text-show-more-link"]')) return;
+      if (node.matches('button, [role="button"], a[href]') && /^(?:显示更多|顯示更多|show more)$/i.test((node.innerText ?? node.textContent ?? '').trim())) {
+        return;
+      }
       if (node.matches('br')) { chunks.push('\n'); return; }
       if (node.matches('img[alt]')) { chunks.push(node.alt); return; }
       if (node.matches('a[href]')) {
@@ -296,8 +299,17 @@
   const statusPattern = /^\/([A-Za-z0-9_]{1,15})\/status\/(\d{1,24})$/;
   const detailId = location.pathname.match(/^\/(?:[A-Za-z0-9_]{1,15}|i\/web)\/status\/(\d{1,24})\/?$/)?.[1];
   const postNode = 'article, [role="article"]';
-  const articles = Array.from(primary.querySelectorAll(legacyPrimary && !search && !profilePath && !videoTab && !immersiveVideo ?
+  const rawArticles = Array.from(primary.querySelectorAll(legacyPrimary && !search && !profilePath && !videoTab && !immersiveVideo ?
     'article[data-testid="tweet"]' : postNode)).filter((article) => !article.parentElement?.closest(postNode));
+  // Unwrap shell [role="article"]/article containers when an inner non-quote article holds the actual post DOM.
+  const articles = rawArticles.map((article) => {
+    const inner = article.querySelector(postNode);
+    if (!inner || inner.closest('[data-testid="quoteTweet"], [role="link"]:not(a)')) return article;
+    const outerHasText = Array.from(article.querySelectorAll('[data-testid="tweetText"], div[dir="auto"].whitespace-pre-wrap'))
+      .some((n) => n.closest(postNode) === article);
+    const innerHasContent = !!(inner.querySelector('[data-testid="tweetText"], [data-testid="User-Name"], div[dir="auto"].whitespace-pre-wrap, time'));
+    return (!outerHasText && innerHasContent) ? inner : article;
+  });
   if (immersiveVideo) {
     const cards = Array.from(primary.querySelectorAll('[data-testid^="cellInnerDiv-tweet-"]'));
     if (cards.length) articles.splice(0, articles.length, ...cards.map((card) => card.querySelector(postNode) || card));
@@ -308,7 +320,7 @@
       .some((node) => /^(?:no (?:post |search )?results\b|we couldn.t find|没有找到|找不到|未找到|沒有找到|沒有搜尋結果|無搜尋結果)/i
         .test(text(node, 200)));
   }
-  const firstVisible = articles.length > 32 ? articles.findIndex((article) =>
+  const firstVisible = articles.length > 64 ? articles.findIndex((article) =>
     article.getBoundingClientRect().bottom > 0) : 0;
   const first = Math.max(0, firstVisible - 3);
   const quoteSelector = '[data-testid="quoteTweet"], [role="link"]:not(a):has([data-testid="tweetText"]), ' +
@@ -512,7 +524,7 @@
     }
     return JSON.stringify({ status: 'waiting' });
   }
-  let candidates = articles.slice(first, first + 32);
+  let candidates = articles.slice(first, first + 64);
   if (detailId) {
     const focus = articles.findIndex((article) => identity(article).match?.[2] === detailId);
     if (focus < 0) {
@@ -528,7 +540,7 @@
         ancestors: new Set(articles.slice(0, focus).map((article) => identity(article).match?.[2]))
       };
       const start = Math.max(focus + 1, first);
-      candidates = [articles[focus], ...articles.slice(start, start + 31)];
+      candidates = [articles[focus], ...articles.slice(start, start + 63)];
     }
   }
   const readReplyParents = () => {
@@ -545,7 +557,8 @@
           const instructions = data?.threaded_conversation_with_injections_v2?.instructions || [];
           for (const instruction of instructions) {
             for (const entry of instruction.entries || []) {
-              const items = entry.content?.items?.map((row) => row.item?.content) || [entry.content?.content];
+              const items = entry.content?.items?.map((row) => row.item?.itemContent || row.item?.content) ||
+                [entry.content?.itemContent || entry.content?.content];
               for (const item of items) {
                 const result = item?.tweet_results?.result;
                 const post = result?.tweet || result;
@@ -562,7 +575,25 @@
     window.__qyxReplyParents = { count, parents };
     return parents;
   };
-  const replyParents = detailId ? readReplyParents() : null;
+  const replyParents = readReplyParents();
+  const hasThreadLineBelow = (article) => {
+    const avatarWrap = article.querySelector('[data-testid="Tweet-User-Avatar"]');
+    if (!avatarWrap || !avatarWrap.parentElement) return false;
+    const col = avatarWrap.parentElement;
+    // X renders a narrow 2px vertical bar div directly below Tweet-User-Avatar when the next cell continues the thread.
+    for (let el = avatarWrap.nextElementSibling; el; el = el.nextElementSibling) {
+      if (el.tagName === 'DIV' && el.childElementCount === 0 && !text(el, 4)) {
+        const w = el.offsetWidth || parseFloat(el.style?.width || '0');
+        const h = el.offsetHeight || parseFloat(el.style?.height || '0');
+        if ((w > 0 && w <= 4 && h >= 8) || el.className?.includes?.('r-1bnu78o') || el.className?.includes?.('r-15d164r')) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  let prevThreadPostId = '';
+  let prevArticleConnectedBelow = false;
   const readQuotePaths = () => {
     const count = document.scripts.length;
     if (window.__qyxQuotePaths?.count === count) return window.__qyxQuotePaths.paths;
@@ -646,11 +677,15 @@
     if (!match || ids.has(match[2])) continue;
     if (article.closest('[data-testid="placementTracking"]') ||
       isAdvertisement(article, (node) => ownElement(article, node))) continue;
-    const thread = detailId && article.closest('[data-entry-id^="conversationthread-"], [id^="conversationthread-"]');
+    const thread = article.closest('[data-entry-id^="conversationthread-"], [id^="conversationthread-"]');
     const threadId = thread && (thread.getAttribute('data-entry-id') || thread.id).match(/^conversationthread-(\d+)$/)?.[1];
-    const explicitParent = detailId && article.closest('[data-in-reply-to-status-id]')
+    const explicitParent = article.closest('[data-in-reply-to-status-id]')
       ?.getAttribute('data-in-reply-to-status-id');
-    const replyToId = explicitParent || replyParents?.get(match[2]) || (threadId !== match[2] ? threadId : '') || '';
+    const chainedParent = prevArticleConnectedBelow && prevThreadPostId && prevThreadPostId !== detailId ? prevThreadPostId : '';
+    const replyToId = explicitParent || replyParents?.get(match[2]) || chainedParent || (threadId && threadId !== match[2] ? threadId : '') || '';
+    const connectedBelow = hasThreadLineBelow(article);
+    prevThreadPostId = match[2];
+    prevArticleConnectedBelow = connectedBelow;
     const nameBox = owned(article, 'User-Name');
     const author = (nameBox ? Array.from(nameBox.querySelectorAll('a')) : links)
       .find((a) => pathOf(a).toLowerCase() === '/' + match[1].toLowerCase() &&
@@ -731,10 +766,15 @@
     };
     const views = Array.from(article.querySelectorAll('a[href$="/analytics"]'))
       .find((anchor) => ownElement(article, anchor) && pathOf(anchor) === match[0] + '/analytics');
-    const body = owned(article, 'tweetText') || ((!legacyPrimary || search || profilePath || immersiveVideo || videoTab) && Array.from(
-      article.querySelectorAll('div[dir="auto"].whitespace-pre-wrap'))
-      .find((node) => ownElement(article, node) && !node.closest('[data-article-part="body"]') &&
-        !articleLink?.contains(node)));
+    const body = owned(article, 'tweetText') || ((!legacyPrimary || detailId || search || profilePath || immersiveVideo || videoTab) && (
+      Array.from(article.querySelectorAll('div[dir="auto"].whitespace-pre-wrap'))
+        .find((node) => ownElement(article, node) && !node.closest('[data-article-part="body"]') &&
+          !articleLink?.contains(node)) ||
+      (detailId && Array.from(article.querySelectorAll('div[dir="auto"], span[dir="auto"]'))
+        .find((node) => ownElement(article, node) &&
+          !node.closest('[data-testid="User-Name"], [data-testid="socialContext"], [role="group"], button, a[href], time, [data-article-part="body"]') &&
+          !articleLink?.contains(node) && text(node, 40).length > 0 && !/^@[A-Za-z0-9_]{1,15}$/.test(text(node, 40))))
+    ));
     const candidateQuote = article.querySelector(quoteSelector);
     const quote = candidateQuote && !isAdvertisement(candidateQuote, (node) => candidateQuote.contains(node)) ?
       candidateQuote : null;
@@ -798,7 +838,13 @@
       control.click();
       return JSON.stringify(snapshot);
     }
+    const showMoreBtn = owned(article, 'tweet-text-show-more-link') ||
+      Array.from(article.querySelectorAll('button, a[href], [role="button"]'))
+        .find((node) => ownElement(article, node) && /^(?:显示更多|顯示更多|show more)$/i.test((node.innerText ?? node.textContent ?? '').trim()));
     const postText = translatedPost(article, match[2], body);
+    const cleanedBody = (postText.body || '').replace(/(?:[ \t\n]*(?:显示更多|顯示更多|Show more))$/i, '').trim();
+    const bodyTruncated = !!showMoreBtn || cleanedBody.length < (postText.body || '').trim().length;
+    if (cleanedBody !== postText.body) postText.body = cleanedBody;
     const heart = likeControl(article);
     const repost = postControl(article, 'repost');
     const bookmark = postControl(article, 'bookmark');
@@ -810,6 +856,7 @@
       avatar,
       time: text(time, 40),
       ...postText,
+      truncated: bodyTruncated,
       bodyLinks: bodyLinks(body),
       articlePath,
       articleTitle,
@@ -838,6 +885,31 @@
     });
     ids.add(match[2]);
     if (snapshot.posts.length >= 32) break;
+  }
+  if (detailId) {
+    let emptyReplies = 0;
+    let sampleDiag = '';
+    for (let i = 0; i < snapshot.posts.length; i++) {
+      const p = snapshot.posts[i];
+      if (p.id === detailId) continue;
+      if (!p.body && !p.photos?.length && !p.video && !p.quote && !p.articlePath && !p.avatar && !p.time) {
+        emptyReplies++;
+        if (!sampleDiag) {
+          const art = candidates.find((a) => identity(a).match?.[2] === p.id);
+          if (art) {
+            const innerTags = Array.from(art.querySelectorAll('*')).slice(0, 10)
+              .map((el) => el.tagName.toLowerCase() + (el.getAttribute('role') ? '[' + el.getAttribute('role') + ']' : '') +
+                (el.getAttribute('data-testid') ? '#' + el.getAttribute('data-testid') : '')).join(',');
+            sampleDiag = 'tag=' + art.tagName.toLowerCase() + ' kids=' + art.childElementCount + ' txtLen=' +
+              text(art, 200).length + ' sub=' + innerTags;
+          }
+        }
+      }
+    }
+    if (emptyReplies > 0) {
+      snapshot.detailDiag = 'legacy=' + (legacyPrimary ? '1' : '0') + ' arts=' + articles.length +
+        ' empty=' + emptyReplies + '/' + snapshot.posts.length + (sampleDiag ? ' ' + sampleDiag : '');
+    }
   }
 
   if (profilePath && /^(?:media(?:\/grid)?|photos|videos)$/.test(profilePath[2] || '')) {

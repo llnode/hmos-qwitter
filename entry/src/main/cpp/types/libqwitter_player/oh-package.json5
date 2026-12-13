@@ -1,0 +1,6 @@
+{
+  "name": "libqwitter_player.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "Qwitter native libmpv + OHCodec player bridge"
+}

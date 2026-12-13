@@ -3,14 +3,25 @@
     "name": "entry",
     "type": "entry",
     "mainElement": "EntryAbility",
-    "deviceTypes": ["phone", "tablet", "2in1"],
+    "deviceTypes": ["phone", "tablet", "2in1", "car", "tv"],
     "deliveryWithInstall": true,
     "installationFree": false,
+    "metadata": [
+      { "name": "ohos.arkui.UIMaterial.state", "value": "enable" }
+    ],
     "pages": "$profile:main_pages",
+    "querySchemes": ["qmart", "qpush"],
     "requestPermissions": [
       { "name": "ohos.permission.INTERNET" },
-      { "name": "ohos.permission.KEEP_BACKGROUND_RUNNING" },
-      { "name": "ohos.permission.DETECT_GESTURE" }
+      { "name": "ohos.permission.DETECT_GESTURE" },
+      {
+        "name": "ohos.permission.DISTRIBUTED_DATASYNC",
+        "reason": "$string:reason_distributed_datasync",
+        "usedScene": {
+          "abilities": ["EntryAbility"],
+          "when": "inuse"
+        }
+      }
     ],
     "abilities": [{
       "name": "EntryAbility",
@@ -19,11 +30,29 @@
       "icon": "$media:app_icon",
       "startWindowIcon": "$media:startup_placeholder",
       "startWindowBackground": "$color:paper",
+      "orientation": "follow_desktop",
+      "supportWindowMode": ["fullscreen", "split", "floating"],
+      "preferMultiWindowOrientation": "landscape_auto",
       "exported": true,
-      "backgroundModes": ["dataTransfer"],
+      "metadata": [
+        { "name": "ohos.ability.window.supportWindowModeInFreeMultiWindow", "value": "fullscreen,split,floating" },
+        { "name": "ohos.ability.window.isMaximize", "value": "true" }
+      ],
       "skills": [{
         "entities": ["entity.system.home"],
         "actions": ["ohos.want.action.home"]
+      }, {
+        "entities": ["entity.system.browsable"],
+        "actions": ["ohos.want.action.viewData"],
+        "uris": [
+          { "scheme": "qwitter", "host": "auth" },
+          { "scheme": "qwitter", "host": "notifications" },
+          { "scheme": "qwitter", "host": "chat" },
+          { "scheme": "qwitter", "host": "tweet" },
+          { "scheme": "qwitter", "host": "profile" },
+          { "scheme": "qwitter", "host": "home" },
+          { "scheme": "qwitter", "host": "open" }
+        ]
       }]
     }]
   }
