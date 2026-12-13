@@ -399,7 +399,7 @@
   }
   const isMsgContainer = (el) => {
     const tid = el.getAttribute('data-testid') || '';
-    return /^(?:dm-message-list|dm-message-list-container|dm-message-scroller|dm-conversation-panel|dm-conversation-content|dm-conversation-header|dm-file-drop-overlay|dm-screen-capture-scope)$/i.test(tid);
+    return /^(?:dm-message-list|dm-message-list-container|dm-message-scroller|dm-message-list-spinner-slot|dm-message-list-loading-indicator|dm-message-list-composer-spacer|dm-conversation-panel|dm-conversation-content|dm-conversation-header|dm-file-drop-overlay|dm-screen-capture-scope|message-status-slot|message-status-line|message-status-seen)$/i.test(tid);
   };
   let messages = nodes(messageLog || root, '[data-message-id], [data-testid^="dm-message-item"], [data-testid^="dm-message-row"], ' +
     '[data-testid^="dm-message-entry"], [data-testid^="dm-message-bubble"], [data-testid="dm-message"], ' +
@@ -413,12 +413,15 @@
   const STATUS_ONLY_MSG_RE = /^(?:已发送|已發送|已送达|已送達|已读|已讀|已查看|已阅|已閱|未读|未讀|发送中|發送中|发送失败|發送失敗|sent|seen|delivered|read|sending|failed)(?:\s*·?\s*(?:(?:上午|下午|凌晨|中午)?\s*\d{1,2}[:：]\d{2}(?:\s*[ap]\.?m\.?)?))?$/i;
   const SYSTEM_BANNER_RE = /^(?:此对话已(?:开启)?端到端加密|消息已端到端加密|端到端加密|end-to-end encrypted|messages?\s+(?:in this chat\s+)?are\s+end-to-end\s+encrypted|encrypted messages?\s+are\s+protected|you can now chat|开始聊天|开始加密对话|成员|成員)$/i;
   const DATE_ONLY_RE = /^(?:今天|昨天|前天|today|yesterday|星期[一二三四五六日天]|周[一二三四五六日天]|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day)?|\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*[日号號]|\d{1,2}\s*月\s*\d{1,2}\s*[日号號]|\d{4}[./-]\d{1,2}[./-]\d{1,2}|\d{1,2}[./-]\d{1,2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,\s*\d{4})?)$/i;
+  const XCHAT_MSG_TID_RE = /^message-(?:text-)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d{6,24})$/i;
   // Structural virtualized-row fallback inside XChat's dm-message-list when explicit testids miss message rows!
   if (messageLog) {
     let rowHost = messageLog;
     for (let depth = 0; depth < 5; depth++) {
       const visChildren = Array.from(rowHost.children).filter((c) => visible(c) && c.getBoundingClientRect().height > 0);
-      if (visChildren.length === 1 && visChildren[0].children.length > 1) {
+      if (visChildren.length === 1 && visChildren[0].children.length > 1 &&
+          !XCHAT_MSG_TID_RE.test(visChildren[0].getAttribute('data-testid') || '') &&
+          !visChildren[0].hasAttribute('data-message-id')) {
         rowHost = visChildren[0];
       } else {
         break;
@@ -440,7 +443,7 @@
       messages = rowCandidates;
     }
     // If XChat groups multiple bubbles inside day/sender sections, split via explicit message-text nodes
-    const textNodes = Array.from(messageLog.querySelectorAll('[data-testid="message-text"], [data-testid="messageText"], [data-message-text]'))
+    const textNodes = Array.from(messageLog.querySelectorAll('[data-testid="message-text"], [data-testid^="message-text-"], [data-testid="messageText"], [data-message-text]'))
       .filter((el) => visible(el) && !el.closest('[data-testid*="quote" i]'));
     if (textNodes.length > messages.length) {
       const bubbleRows = [];
@@ -449,7 +452,7 @@
         let host = tn;
         for (let p = tn.parentElement, step = 0; p && p !== messageLog && p !== rowHost && step < 4; p = p.parentElement, step++) {
           if (isMsgContainer(p)) break;
-          const containedTexts = p.querySelectorAll('[data-testid="message-text"], [data-testid="messageText"], [data-message-text]');
+          const containedTexts = p.querySelectorAll('[data-testid="message-text"], [data-testid^="message-text-"], [data-testid="messageText"], [data-message-text]');
           if (containedTexts.length > 1) break;
           host = p;
         }
@@ -573,10 +576,58 @@
     }
     return fallbackDefault;
   };
+  const extractXChatMessageId = (node) => {
+    const check = (el) => {
+      if (!el || !el.getAttribute) return '';
+      const tid = el.getAttribute('data-testid') || '';
+      const m = XCHAT_MSG_TID_RE.exec(tid);
+      return m ? m[1] : '';
+    };
+    const direct = check(node);
+    if (direct) return direct;
+    if (node && node.querySelectorAll) {
+      for (const el of node.querySelectorAll('[data-testid^="message-"]')) {
+        const hit = check(el);
+        if (hit) return hit;
+      }
+    }
+    return '';
+  };
+  const extractXChatReactions = (node, bodyNode) => {
+    if (!node || !node.querySelectorAll) return [];
+    const out = [];
+    const seenEmoji = new Set();
+    for (const btn of node.querySelectorAll('button')) {
+      if (bodyNode && bodyNode.contains(btn)) continue;
+      const tid = btn.getAttribute('data-testid') || '';
+      if (/^message-(?:reaction|reply|overflow|download)-button/i.test(tid)) continue;
+      if (btn.closest('[data-testid*="quote" i]')) continue;
+      let emoji = '';
+      const img = btn.querySelector('img[alt]');
+      if (img && isEmojiImg(img)) {
+        emoji = (img.getAttribute('alt') || '').trim();
+      }
+      const btnText = (btn.innerText || btn.textContent || '').trim();
+      if (!emoji && btnText) {
+        const cleaned = btnText.replace(/\d+/g, '').trim();
+        if (cleaned && cleaned.length <= 8 && !/[A-Za-z\u4e00-\u9fff]/.test(cleaned)) {
+          emoji = cleaned;
+        }
+      }
+      if (!emoji || seenEmoji.has(emoji)) continue;
+      seenEmoji.add(emoji);
+      const numMatch = /\b(\d+)\b/.exec(btnText);
+      const count = numMatch ? Math.max(1, Number(numMatch[1])) : 1;
+      const cls = String(btn.className || '');
+      const mine = btn.getAttribute('aria-pressed') === 'true' || cls.includes('bg-chat-accent');
+      out.push({ emoji, count, mine });
+    }
+    return out;
+  };
   let senderInGroup = '';
   let currentDate = '';
   for (const node of messages.slice(-150)) {
-    const bodyNode = node.querySelector('[data-testid="message-text"], [data-testid="messageText"], [data-message-text]');
+    const bodyNode = node.querySelector('[data-testid="message-text"], [data-testid^="message-text-"], [data-testid="messageText"], [data-message-text]');
     const original = text(bodyNode || node, 4000);
     const mediaImg = Array.from(node.querySelectorAll('img')).map((img) => img.currentSrc || img.src || img.getAttribute('src') || '')
       .find((src) => /^https:\/\/pbs\.twimg\.com\//.test(src) && !AVATAR_URL_RE.test(src)) || '';
@@ -646,19 +697,21 @@
     const rawSender = senderNode?.getAttribute('data-sender-name') || oldSender || labels.sender || namedByLabel || senderInGroup;
     const sender = BOGUS_CHAT_TITLE_RE.test(rawSender) ? '' : rawSender;
     if (!outgoing) senderInGroup = sender;
+    const xchatMid = extractXChatMessageId(node);
     const rawMid = cleanId(node.getAttribute('data-message-id') || node.getAttribute('data-id') || '');
     const baseId = rawMid && /^\d{1,24}$/.test(rawMid) ? rawMid :
-      'm:' + (rawMid || hash([oldSender, oldTime, original || mediaImg || sharedStatusHref].join('\n')));
+      (xchatMid ? ('m:' + xchatMid) : ('m:' + (rawMid || hash([oldSender, oldTime, original || mediaImg || sharedStatusHref].join('\n')))));
     let id = baseId;
     if (seen.has(id)) {
-      if (rawMid && /^\d{1,24}$/.test(rawMid)) continue;
+      if ((rawMid && /^\d{1,24}$/.test(rawMid)) || xchatMid) continue;
       let dup = 2;
       while (seen.has(baseId + '#' + dup)) dup++;
       id = baseId + '#' + dup;
     }
     seen.add(id);
-    page.messages.push({ id, title: sender, text: body, time, avatar: messageAvatar(node, bodyNode),
-      mediaUrl: mediaImg, sharedTweetPath: sharedStatusHref, path: '', kind: 'message', outgoing });
+    const reactions = extractXChatReactions(node, bodyNode);
+    page.messages.push({ id, xchatId: xchatMid, title: sender, text: body, time, avatar: messageAvatar(node, bodyNode),
+      mediaUrl: mediaImg, sharedTweetPath: sharedStatusHref, reactions, path: '', kind: 'message', outgoing });
   }
   page.messages = page.messages.slice(-150);
   page.empty = !page.rows.length && !!root.querySelector('[data-testid="emptyState"], [data-testid="empty_state_header_text"]');

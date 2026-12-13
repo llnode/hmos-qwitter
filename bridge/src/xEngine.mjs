@@ -35,13 +35,16 @@ import { classifyCloudLoginDom } from './cloudLoginState.mjs';
 import {
   cleanDmMessageText,
   extractPeerUserId,
+  extractXChatMessageUuid,
   formatDmTimestampLabel,
   isBogusDmTitle,
   isDefaultAvatarUrl,
   isPlaceholderDmMessageText,
   isRealAvatarUrl,
   isRelativeTimeLabel,
+  isValidDmConvId,
   mergeXChatChronologicalSlices,
+  normalizeEmojiForCompare,
   normalizeXChatConvMeta,
   normalizeXChatMessageTime,
   parseRelativeDmTimeToMs,
@@ -3289,7 +3292,7 @@ export class XBridgeEngine {
       if (!r) continue;
       const meta = normalizeXChatConvMeta(r.id, r.path);
       const cid = meta.id;
-      if (!cid) continue;
+      if (!cid || !isValidDmConvId(cid)) continue;
 
       const existing = this.store.getDmConversation(cid);
       const restConv = restConvMap ? (restConvMap.get(cid) || null) : null;
@@ -3426,6 +3429,13 @@ export class XBridgeEngine {
       byId.set(canonicalId, merged);
     }
 
+    // 1.5 Purge any bogus synthetic hash-only conversation rows (e.g. `1n3fwuo` from Grok Bot / chrome links)
+    for (const c of this.store.getDmConversations(200)) {
+      if (!isValidDmConvId(c.id)) {
+        this.store.deleteDmConversation(c.id);
+      }
+    }
+
     // 2. Collect all 1:1 peer IDs that need real name / @handle / pbs.twimg.com avatar resolution
     const current = this.store.getDmConversations(200);
     const peerIdsToFetch = [];
@@ -3537,6 +3547,29 @@ export class XBridgeEngine {
         ? pickBestAvatar(ownMeta.avatar)
         : pickBestAvatar(userInfo?.avatar, r.avatar, !isGroup ? fallbackAvatar : '');
 
+      const parsedReactions = [];
+      if (Array.isArray(r.reactions)) {
+        const ownUid = this.getOwnUserIdFromCookies();
+        for (const rr of r.reactions) {
+          const em = String(rr?.emoji || '').trim();
+          if (!em) continue;
+          const cnt = Math.max(1, Math.min(20, Number(rr?.count) || 1));
+          const mine = Boolean(rr?.mine);
+          for (let k = 0; k < cnt; k++) {
+            const isMineEntry = mine && k === 0;
+            parsedReactions.push({
+              id: `xchat-r-${i}-${em}-${k}`,
+              emoji: em,
+              reactionKey: 'emoji',
+              senderId: isMineEntry ? ownUid : '',
+              senderHandle: isMineEntry ? String(ownMeta.handle || '') : '',
+              senderName: isMineEntry ? String(ownMeta.name || ownMeta.handle || '') : '',
+              mine: isMineEntry,
+              timestampMs: baseTs + i * 1000,
+            });
+          }
+        }
+      }
       out.push({
         id: String(r.id),
         conversationId: convId,
@@ -3559,7 +3592,7 @@ export class XBridgeEngine {
         replyToMessageId: '',
         replyToSenderName: '',
         replyToText: '',
-        reactions: [],
+        reactions: parsedReactions,
         edited: false,
         sharedTweetPath: String(r.sharedTweetPath || ''),
         time: normalizeXChatMessageTime(r.time || ''),
@@ -4051,7 +4084,9 @@ export class XBridgeEngine {
       let stableTicks = 0;
       let bestRealCount = 0;
       for (let i = 0; i < 14; i++) {
+        if (page.isClosed()) break;
         await sleep(850);
+        if (page.isClosed()) break;
         const pinSt = await this.inspectXChatPinScreen(page);
         if (pinSt.onPinRoute || pinSt.pinInputRect) {
           this.store.setKv('xchat_e2ee_state', { unlocked: false, unlockedAt: 0 });
@@ -4875,57 +4910,307 @@ export class XBridgeEngine {
     return { ok: Boolean(!resp || resp.ok), conversationId: cleanConv };
   }
 
+  applyOptimisticDmReactionCache(cleanConv, targetMsgId, cleanEmoji, remove) {
+    const cachedMsgs = this.store.getDmMessages(cleanConv, 200);
+    const ownUserId = this.getOwnUserIdFromCookies();
+    const ownHandle = this.store.getSessionMeta().handle || '';
+    const ownName = this.store.getSessionMeta().name || ownHandle;
+    const normEmoji = normalizeEmojiForCompare(cleanEmoji);
+    const target = cachedMsgs.find((m) => m.id === targetMsgId);
+    if (!target) return;
+    const existing = Array.isArray(target.reactions) ? target.reactions : [];
+    if (remove) {
+      target.reactions = existing.filter((r) => !(normalizeEmojiForCompare(r.emoji) === normEmoji && (r.mine || r.senderId === ownUserId)));
+    } else {
+      target.reactions = existing.filter((r) => !(r.mine || r.senderId === ownUserId));
+      target.reactions.push({
+        id: 'vps-' + Date.now(),
+        emoji: cleanEmoji,
+        reactionKey: 'emoji',
+        senderId: ownUserId,
+        senderHandle: ownHandle,
+        senderName: ownName,
+        mine: true,
+        timestampMs: Date.now(),
+      });
+    }
+    this.store.upsertDmMessages(cleanConv, [target]);
+  }
+
+  async sendEncryptedXChatReaction(cleanConv, rawMessageId, cleanEmoji, remove = false) {
+    const cachedMsgs = this.store.getDmMessages(cleanConv, 200);
+    const cachedTarget = cachedMsgs.find((m) => m.id === rawMessageId) || null;
+    const targetUuid = extractXChatMessageUuid(rawMessageId);
+    const targetText = cleanDmMessageText(cachedTarget?.text || '');
+    const normWanted = normalizeEmojiForCompare(cleanEmoji);
+
+    return this.withLock(`xchat:react:${cleanConv}`, async () => {
+      const page = await this.ensureSignedInSession();
+      const existingConv = this.store.getDmConversation(cleanConv);
+      const routePath = this.resolveXChatRoutePath(cleanConv, existingConv);
+      const targetUrl = `${X_ORIGIN}${routePath}`;
+      if (!page.url().includes(routePath)) {
+        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 22000 });
+      }
+
+      let clickedRow = false;
+      for (let tick = 0; tick < 10; tick++) {
+        if (page.isClosed()) throw new Error('xchat_page_closed');
+        await sleep(650);
+        const pinSt = await this.inspectXChatPinScreen(page);
+        if (pinSt.onPinRoute || pinSt.pinInputRect) {
+          this.store.setKv('xchat_e2ee_state', { unlocked: false, unlockedAt: 0 });
+          throw new Error('xchat_locked');
+        }
+        const ready = await page.evaluate(() => {
+          const scopes = [document.body];
+          for (let i = 0; i < scopes.length && i < 24; i++) {
+            for (const el of scopes[i].querySelectorAll('*')) if (el.shadowRoot) scopes.push(el.shadowRoot);
+          }
+          for (const sc of scopes) {
+            if (sc.querySelector('[data-testid^="message-text-"], [data-testid="dm-message-list"]')) return true;
+          }
+          return false;
+        }).catch(() => false);
+        if (ready) break;
+        if (!clickedRow && tick >= 2) {
+          const snap = await this.evalReadInbox(page, '');
+          const matchedRow = snap?.rows?.find((row) => normalizeXChatConvMeta(row.id, row.path).id === cleanConv);
+          if (matchedRow && matchedRow.id) {
+            clickedRow = true;
+            await this.evalReadInbox(page, matchedRow.id);
+          }
+        }
+      }
+
+      const locateTarget = async () => {
+        return await page.evaluate(({ uuid, wantedText, wantedEmoji, wantRemove }) => {
+          const normEm = (s) => String(s || '').trim().replace(/[\uFE0E\uFE0F]/g, '');
+          const scopes = [document.body];
+          for (let i = 0; i < scopes.length && i < 24; i++) {
+            for (const el of scopes[i].querySelectorAll('*')) if (el.shadowRoot) scopes.push(el.shadowRoot);
+          }
+          const msgRe = /^message-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d{6,24})$/i;
+          let foundEl = null;
+          let foundId = '';
+
+          // 1. Exact UUID / message ID match
+          if (uuid) {
+            for (const sc of scopes) {
+              const el = sc.querySelector(`[data-testid="message-${uuid}"]`);
+              if (el) { foundEl = el; foundId = uuid; break; }
+            }
+          }
+          // 2. Fallback: match by message text (handles legacy cached `m:<hash>` IDs!)
+          if (!foundEl && wantedText) {
+            const normTarget = wantedText.replace(/\s+/g, ' ').trim();
+            for (const sc of scopes) {
+              for (const el of sc.querySelectorAll('[data-testid^="message-"]')) {
+                const tid = el.getAttribute('data-testid') || '';
+                const m = msgRe.exec(tid);
+                if (!m) continue;
+                const txtEl = el.querySelector(`[data-testid="message-text-${m[1]}"]`) || el;
+                const txt = (txtEl.innerText || txtEl.textContent || '').replace(/\s+/g, ' ').trim();
+                if (txt && (txt === normTarget || txt.includes(normTarget) || normTarget.includes(txt))) {
+                  foundEl = el;
+                  foundId = m[1];
+                  break;
+                }
+              }
+              if (foundEl) break;
+            }
+          }
+          if (!foundEl) return null;
+          foundEl.scrollIntoView({ block: 'center', behavior: 'instant' });
+          const rect = foundEl.getBoundingClientRect();
+
+          // If removing and an existing selected pill for this emoji is right on the message, return its rect!
+          if (wantRemove) {
+            for (const btn of foundEl.querySelectorAll('button')) {
+              const tid = btn.getAttribute('data-testid') || '';
+              if (/^message-(?:reaction|reply|overflow|download)-button/i.test(tid)) continue;
+              const img = btn.querySelector('img[alt]');
+              const em = img ? (img.getAttribute('alt') || '') : (btn.innerText || '').replace(/\d+/g, '');
+              const cls = String(btn.className || '');
+              const isMine = btn.getAttribute('aria-pressed') === 'true' || cls.includes('bg-chat-accent');
+              if (isMine && normEm(em) === wantedEmoji) {
+                const pr = btn.getBoundingClientRect();
+                if (pr.width > 4 && pr.height > 4) {
+                  return { foundId, rect: { x: rect.x, y: rect.y, w: rect.width, h: rect.height }, directPill: { x: pr.x, y: pr.y, w: pr.width, h: pr.height } };
+                }
+              }
+            }
+          }
+
+          return { foundId, rect: { x: rect.x, y: rect.y, w: rect.width, h: rect.height }, directPill: null };
+        }, { uuid: targetUuid, wantedText: targetText, wantedEmoji: normWanted, wantRemove: Boolean(remove) }).catch(() => null);
+      };
+
+      let found = await locateTarget();
+      // If the message is older than the bottom viewport, scroll up up to 4 screens to find it!
+      for (let scStep = 0; !found && scStep < 4; scStep++) {
+        await page.evaluate(() => {
+          const scopes = [document.body];
+          for (let i = 0; i < scopes.length && i < 24; i++) {
+            for (const el of scopes[i].querySelectorAll('*')) if (el.shadowRoot) scopes.push(el.shadowRoot);
+          }
+          for (const sc of scopes) {
+            const s = sc.querySelector('[data-testid="dm-message-scroller"]');
+            if (s && s.scrollHeight > s.clientHeight + 10) {
+              const colRev = getComputedStyle(s).flexDirection === 'column-reverse';
+              const delta = Math.max(360, Math.round(s.clientHeight * 0.78));
+              s.scrollTop = colRev ? s.scrollTop - delta : Math.max(0, s.scrollTop - delta);
+              s.dispatchEvent(new Event('scroll', { bubbles: true }));
+              break;
+            }
+          }
+        }).catch(() => {});
+        await sleep(800);
+        found = await locateTarget();
+      }
+      if (!found || !found.foundId) {
+        throw new Error('xchat_reaction_target_not_found');
+      }
+
+      // Fast path: clicking existing selected pill directly toggles/removes the reaction
+      if (remove && found.directPill) {
+        await page.mouse.click(found.directPill.x + found.directPill.w / 2, found.directPill.y + found.directPill.h / 2);
+        await sleep(700);
+        this.applyOptimisticDmReactionCache(cleanConv, rawMessageId, cleanEmoji, true);
+        return { ok: true, encrypted: true, removed: true, emoji: cleanEmoji };
+      }
+
+      // Hover message so hover action rail (`message-reaction-button-${foundId}`) appears
+      await page.mouse.move(found.rect.x + found.rect.w / 2, found.rect.y + found.rect.h / 2);
+      await sleep(300);
+
+      let reactBtnRect = null;
+      for (let retry = 0; retry < 4; retry++) {
+        reactBtnRect = await page.evaluate((fid) => {
+          const scopes = [document.body];
+          for (let i = 0; i < scopes.length && i < 24; i++) {
+            for (const el of scopes[i].querySelectorAll('*')) if (el.shadowRoot) scopes.push(el.shadowRoot);
+          }
+          for (const sc of scopes) {
+            const btn = sc.querySelector(`[data-testid="message-reaction-button-${fid}"]`);
+            if (btn) {
+              const r = btn.getBoundingClientRect();
+              if (r.width > 4 && r.height > 4) return { x: r.x, y: r.y, w: r.width, h: r.height };
+            }
+          }
+          return null;
+        }, found.foundId).catch(() => null);
+        if (reactBtnRect) break;
+        await page.mouse.move(found.rect.x + Math.min(40, found.rect.w / 3), found.rect.y + found.rect.h / 2);
+        await sleep(250);
+      }
+      if (!reactBtnRect) {
+        throw new Error('xchat_reaction_button_not_found');
+      }
+
+      await page.mouse.click(reactBtnRect.x + reactBtnRect.w / 2, reactBtnRect.y + reactBtnRect.h / 2);
+      await sleep(400);
+
+      const pickEmojiInPopover = async () => {
+        return await page.evaluate(({ wantedNorm, wantRemove }) => {
+          const normEm = (s) => String(s || '').trim().replace(/[\uFE0E\uFE0F]/g, '');
+          const scopes = [document.body];
+          for (let i = 0; i < scopes.length && i < 24; i++) {
+            for (const el of scopes[i].querySelectorAll('*')) if (el.shadowRoot) scopes.push(el.shadowRoot);
+          }
+          let moreBtn = null;
+          for (const sc of scopes) {
+            for (const btn of sc.querySelectorAll('button')) {
+              if (btn.closest && btn.closest('[data-testid="dm-message-list"]')) continue;
+              const r = btn.getBoundingClientRect();
+              if (r.width <= 4 || r.height <= 4) continue;
+              const al = btn.getAttribute('aria-label') || '';
+              if (/more\s+reactions|更多回应|更多表情|更多/i.test(al)) {
+                moreBtn = { x: r.x, y: r.y, w: r.width, h: r.height };
+              }
+              const img = btn.querySelector('img[alt]');
+              const imgAlt = img ? (img.getAttribute('alt') || '') : '';
+              const txt = (btn.innerText || btn.textContent || '').trim();
+              if (normEm(al) === wantedNorm || normEm(imgAlt) === wantedNorm || (txt && txt.length <= 8 && normEm(txt) === wantedNorm)) {
+                const hasPressedAttr = btn.hasAttribute('aria-pressed');
+                const pressed = btn.getAttribute('aria-pressed') === 'true';
+                const alreadyDesired = hasPressedAttr && (wantRemove ? !pressed : pressed);
+                return { status: alreadyDesired ? 'already' : 'found', rect: { x: r.x, y: r.y, w: r.width, h: r.height } };
+              }
+            }
+          }
+          return { status: 'missing', moreBtn };
+        }, { wantedNorm: normWanted, wantRemove: Boolean(remove) }).catch(() => ({ status: 'missing', moreBtn: null }));
+      };
+
+      let picked = await pickEmojiInPopover();
+      if (picked.status === 'missing' && picked.moreBtn) {
+        // Open full emoji picker panel (`sVe`) and find the requested emoji
+        await page.mouse.click(picked.moreBtn.x + picked.moreBtn.w / 2, picked.moreBtn.y + picked.moreBtn.h / 2);
+        await sleep(550);
+        picked = await pickEmojiInPopover();
+      }
+
+      if (picked.status === 'found' && picked.rect) {
+        await page.mouse.click(picked.rect.x + picked.rect.w / 2, picked.rect.y + picked.rect.h / 2);
+        await sleep(700);
+      } else if (picked.status !== 'already') {
+        await page.keyboard.press('Escape').catch(() => {});
+        throw new Error('xchat_reaction_emoji_not_found');
+      } else {
+        await page.keyboard.press('Escape').catch(() => {});
+      }
+
+      this.applyOptimisticDmReactionCache(cleanConv, rawMessageId, cleanEmoji, Boolean(remove));
+      await this.persistContextCookies();
+      return { ok: true, encrypted: true, removed: Boolean(remove), emoji: cleanEmoji };
+    }, 30000);
+  }
+
   async sendDmReaction({ conversationId, convId, messageId, emoji, remove = false } = {}) {
-    const cleanConv = String(conversationId || convId || '').replace(/^c:/i, '').trim();
-    const cleanMsgId = String(messageId || '').replace(/[^0-9]/g, '');
+    const cleanConv = normalizeXChatConvMeta(conversationId || convId || '').id ||
+      String(conversationId || convId || '').replace(/^c:/i, '').trim();
+    const rawMsgId = String(messageId || '').trim();
     const cleanEmoji = String(emoji || '').trim();
-    if (!cleanConv || !cleanMsgId || !cleanEmoji) throw new Error('missing_reaction_params');
+    if (!cleanConv || !rawMsgId || !cleanEmoji) throw new Error('missing_reaction_params');
+
+    const convMeta = this.store.getDmConversation(cleanConv);
+    const isEncryptedConv = Boolean(convMeta && (convMeta.encrypted || String(convMeta.path || '').includes('/i/chat/')));
+    const isPureNumericRestId = /^\d{10,24}$/.test(rawMsgId);
+
+    // Route XChat E2EE messages (`m:<uuid>`, UUID, or encrypted conversation) through unlocked XChat session!
+    if (!isPureNumericRestId) {
+      if (!this.isXChatUnlocked()) throw new Error('xchat_locked');
+      return await this.sendEncryptedXChatReaction(cleanConv, rawMsgId, cleanEmoji, Boolean(remove));
+    }
+
     const headers = this.buildHttpHeaders(`${X_ORIGIN}/messages/${encodeURIComponent(cleanConv)}`);
     if (!headers) throw new Error('no_session_cookies');
 
     const endpoint = remove
       ? `${X_ORIGIN}/i/api/1.1/dm/reaction/delete.json`
       : `${X_ORIGIN}/i/api/1.1/dm/reaction/new.json`;
-    const body = {
+    // X v1.1 DM reaction API REQUIRES query/form-urlencoded params (JSON body returns HTTP 400 code 38!)
+    const qs = new URLSearchParams({
       conversation_id: cleanConv,
-      dm_id: cleanMsgId,
+      dm_id: rawMsgId,
       reaction_key: 'emoji',
       emoji_reaction: cleanEmoji,
-    };
-    const resp = await fetch(endpoint, {
+    });
+    const resp = await fetch(`${endpoint}?${qs.toString()}`, {
       method: 'POST',
-      headers: { ...headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: qs.toString(),
       signal: AbortSignal.timeout(10000),
     });
     const text = await resp.text().catch(() => '');
     if (!resp.ok) {
+      if ((isEncryptedConv || resp.status === 400 || resp.status === 404) && this.isXChatUnlocked()) {
+        return await this.sendEncryptedXChatReaction(cleanConv, rawMsgId, cleanEmoji, Boolean(remove));
+      }
       throw new Error(`dm_reaction_http_${resp.status}:${text.slice(0, 120)}`);
     }
-    // Update cached message reactions optimistically
-    const cachedMsgs = this.store.getDmMessages(cleanConv, 200);
-    const ownUserId = this.getOwnUserIdFromCookies();
-    const ownHandle = this.store.getSessionMeta().handle || '';
-    const target = cachedMsgs.find((m) => m.id === cleanMsgId);
-    if (target) {
-      const existing = Array.isArray(target.reactions) ? target.reactions : [];
-      if (remove) {
-        target.reactions = existing.filter((r) => !(r.emoji === cleanEmoji && (r.mine || r.senderId === ownUserId)));
-      } else {
-        target.reactions = existing.filter((r) => !(r.mine || r.senderId === ownUserId));
-        target.reactions.push({
-          id: 'vps-' + Date.now(),
-          emoji: cleanEmoji,
-          reactionKey: 'emoji',
-          senderId: ownUserId,
-          senderHandle: ownHandle,
-          senderName: ownHandle,
-          mine: true,
-          timestampMs: Date.now(),
-        });
-      }
-      this.store.upsertDmMessages(cleanConv, [target]);
-    }
+    this.applyOptimisticDmReactionCache(cleanConv, rawMsgId, cleanEmoji, Boolean(remove));
     return { ok: true, removed: Boolean(remove), emoji: cleanEmoji };
   }
 
@@ -5356,7 +5641,7 @@ export class XBridgeEngine {
     return {
       ok: true,
       service: 'qwitter-bridge',
-      version: '1.6.4',
+      version: '1.6.5',
       accountId: this.accountId,
       domain: String(process.env.BRIDGE_DOMAIN || '').trim(),
       httpsConfigured: Boolean(String(process.env.BRIDGE_DOMAIN || '').trim()),

@@ -38,10 +38,13 @@ import {
   cleanDmMessageText,
   extractPeerUserId,
   extractXChatEventTimestampMs,
+  extractXChatMessageUuid,
   formatDmTimestampLabel,
   isBogusDmTitle,
   isPlaceholderDmMessageText,
+  isValidDmConvId,
   mergeXChatChronologicalSlices,
+  normalizeEmojiForCompare,
   normalizeXChatConvMeta,
   normalizeXChatMessageTime,
   parseRelativeDmTimeToMs,
@@ -1602,4 +1605,115 @@ test('v1.6.4: read-inbox.js executes cleanly on XChat conversation & message DOM
   assert.equal(res.rows[0].avatar, 'https://pbs.twimg.com/profile_images/1866/pic_bigger.jpg');
   assert.equal(res.messages.length, 1);
   assert.equal(res.messages[0].text, 'Hello Andy');
+});
+
+test('v1.6.5: DM conv ID validation, emoji variation normalization, XChat UUID & reaction pill scraping', async () => {
+  assert.equal(isValidDmConvId('1233394116-1774035432616960000'), true);
+  assert.equal(isValidDmConvId('1718466190383956134'), true);
+  assert.equal(isValidDmConvId('1n3fwuo'), false);
+  assert.equal(isValidDmConvId('c:1n3fwuo'), false);
+
+  assert.equal(normalizeEmojiForCompare('❤️'), normalizeEmojiForCompare('❤'));
+  assert.equal(normalizeEmojiForCompare('👍'), '👍');
+
+  assert.equal(
+    extractXChatMessageUuid('m:dbc539c9-0e6f-4d05-bee5-538f65b54c68'),
+    'dbc539c9-0e6f-4d05-bee5-538f65b54c68'
+  );
+  assert.equal(extractXChatMessageUuid('m:840763125284687877'), '840763125284687877');
+  assert.equal(extractXChatMessageUuid('m:9y5v3m'), '');
+
+  // Verify read-inbox.js extracts real XChat UUID and existing reaction pills
+  const vm = await import('node:vm');
+  const { readFileSync } = await import('node:fs');
+  const script = readFileSync(new URL('../shared/read-inbox.js', import.meta.url), 'utf8');
+  const makeEl = (tag, attrs = {}, innerText = '', children = [], className = '') => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      localName: tag.toLowerCase(),
+      nodeType: 1,
+      attrs: { ...attrs },
+      className,
+      innerText,
+      textContent: innerText,
+      children,
+      childElementCount: children.length,
+      parentElement: null,
+      style: {},
+      scrollHeight: 900,
+      clientHeight: 900,
+      scrollTop: 0,
+      get firstChild() { return children[0] || null; },
+      nextSibling: null,
+      ownerDocument: null,
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); },
+      closest() { return null; },
+      matches() { return false; },
+      contains(node) {
+        if (node === this) return true;
+        return children.some((c) => c.contains(node));
+      },
+      getBoundingClientRect() { return { top: 100, bottom: 140, left: 20, right: 260, width: 240, height: 40 }; },
+      getRootNode() { return { getElementById: () => null }; },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (node) => {
+          for (const c of (node.children || [])) {
+            const tid = c.attrs?.['data-testid'] || '';
+            if (
+              (sel.includes('dm-message-list') && tid === 'dm-message-list') ||
+              (sel.includes('message-text-') && tid.startsWith('message-text-')) ||
+              (sel === '[data-testid^="message-"]' && tid.startsWith('message-')) ||
+              (sel === 'button' && c.tagName === 'BUTTON') ||
+              (sel === 'img[alt]' && c.tagName === 'IMG' && c.attrs?.alt) ||
+              (sel === 'img' && c.tagName === 'IMG')
+            ) {
+              out.push(c);
+            }
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    for (let i = 0; i < children.length; i++) {
+      children[i].parentElement = el;
+      children[i].nextSibling = children[i + 1] || null;
+    }
+    return el;
+  };
+
+  const uuid = 'dbc539c9-0e6f-4d05-bee5-538f65b54c68';
+  const emojiImg = makeEl('img', { src: 'https://abs-0.twimg.com/emoji/v2/svg/2764.svg', alt: '❤️' });
+  const pillBtn = makeEl('button', { type: 'button', 'aria-pressed': 'true' }, '2', [emojiImg], 'rounded-full bg-chat-accent');
+  const reactHoverBtn = makeEl('button', { type: 'button', 'data-testid': `message-reaction-button-${uuid}` }, '');
+  const textBubble = makeEl('div', { 'data-testid': `message-text-${uuid}` }, 'Encrypted hello');
+  const msgWrapper = makeEl('div', { 'data-testid': `message-${uuid}`, 'data-outgoing': 'false' }, 'Encrypted hello', [textBubble, pillBtn, reactHoverBtn]);
+  const msgList = makeEl('div', { 'data-testid': 'dm-message-list' }, '', [msgWrapper]);
+  const body = makeEl('body', {}, '', [msgList]);
+  const win = {
+    top: null,
+    location: { origin: 'https://x.com', pathname: '/i/chat/1233394116-1774035432616960000' },
+    getComputedStyle: () => ({ direction: 'ltr', flexDirection: 'column' }),
+    URL,
+    console: { info() {}, warn() {} },
+  };
+  win.top = win;
+  const doc = { body, baseURI: 'https://x.com/i/chat/1233394116-1774035432616960000', location: win.location, defaultView: win, querySelector: (s) => body.querySelector(s), querySelectorAll: (s) => body.querySelectorAll(s) };
+  const bindDoc = (el) => { el.ownerDocument = doc; for (const c of el.children) bindDoc(c); };
+  bindDoc(body);
+
+  const res = vm.runInNewContext(`var qyxInboxOpenKey = ''; var qyxNotificationCategory = null; ${script}`, {
+    window: win, document: doc, location: win.location, URL, console: win.console,
+  });
+  assert.equal(res.messages.length, 1);
+  assert.equal(res.messages[0].id, `m:${uuid}`);
+  assert.equal(res.messages[0].xchatId, uuid);
+  assert.equal(res.messages[0].reactions.length, 1);
+  assert.equal(res.messages[0].reactions[0].emoji, '❤️');
+  assert.equal(res.messages[0].reactions[0].count, 2);
+  assert.equal(res.messages[0].reactions[0].mine, true);
 });

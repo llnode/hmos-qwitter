@@ -81,6 +81,33 @@ export function isBogusDmTitle(title) {
 }
 
 /**
+ * Validates that a canonical DM conversation ID is a genuine X 1:1 pair (`uidA-uidB`)
+ * or numeric group ID (`10-24 digits`), rejecting synthetic FNV hash rows (e.g. `1n3fwuo`).
+ */
+export function isValidDmConvId(convId) {
+  const s = String(convId || '').replace(/^c:/i, '').trim();
+  return /^\d{1,24}-\d{1,24}$/.test(s) || /^\d{10,24}$/.test(s);
+}
+
+/**
+ * Strips Unicode emoji variation selectors (U+FE0F / U+FE0E) so "❤️" and "❤" match reliably.
+ */
+export function normalizeEmojiForCompare(emoji) {
+  return String(emoji || '').trim().replace(/[\uFE0E\uFE0F]/g, '');
+}
+
+/**
+ * Extracts a genuine XChat DOM message ID (UUID or 6-24 digit ID) from `m:<id>` or raw `<id>`.
+ * Returns empty string for synthetic FNV hashes like `m:9y5v3m`.
+ */
+export function extractXChatMessageUuid(rawId) {
+  const s = String(rawId || '').replace(/^m:/i, '').trim();
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return s;
+  if (/^\d{6,24}$/.test(s)) return s;
+  return '';
+}
+
+/**
  * Canonicalizes XChat / REST DM conversation identifiers and paths.
  * Crucially maps XChat group IDs (`g1718466190383956134` / `g:1718...`) to the same
  * canonical numeric group ID (`1718466190383956134`) used by REST DM while preserving
@@ -477,11 +504,15 @@ function mergeTwoSliceMessages(prev, incoming) {
     ...prev,
     ...incoming,
     id: prev.id || incoming.id,
+    xchatId: prev.xchatId || incoming.xchatId || '',
     title: bestSender,
     time: bestTime,
     avatar: pickBestAvatar(prev.avatar, incoming.avatar),
     mediaUrl: prev.mediaUrl || incoming.mediaUrl || '',
     sharedTweetPath: prev.sharedTweetPath || incoming.sharedTweetPath || '',
+    reactions: Array.isArray(incoming.reactions) && incoming.reactions.length > 0
+      ? incoming.reactions
+      : (Array.isArray(prev.reactions) ? prev.reactions : []),
   };
 }
 
