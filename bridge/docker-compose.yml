@@ -3,6 +3,7 @@ services:
     build: .
     container_name: qwitter-bridge
     restart: unless-stopped
+    init: true
     shm_size: "512m"
     mem_limit: "1536m"
     ports:
@@ -16,6 +17,7 @@ services:
       - FEED_POLL_INTERVAL_SEC=${FEED_POLL_INTERVAL_SEC:-60}
       - PUSH_POLL_INTERVAL_SEC=${PUSH_POLL_INTERVAL_SEC:-60}
       - MAX_BROWSER_RSS_MB=${MAX_BROWSER_RSS_MB:-650}
+      - BROWSER_IDLE_SLEEP_SEC=${BROWSER_IDLE_SLEEP_SEC:-300}
       - SQLITE_COMPRESS=${SQLITE_COMPRESS:-1}
       - UPSTREAM_PROXY=${UPSTREAM_PROXY:-}
       - QID_ISSUER=${QID_ISSUER:-https://account.qabc.net}

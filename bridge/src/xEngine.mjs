@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 let cachedPlaywrightFirefox = null;
 async function getPlaywrightFirefox() {
@@ -454,15 +454,105 @@ export async function probeXCookiesIdentity(cookies = [], _upstreamProxy = '', {
   return result;
 }
 
-function readLinuxTreeRssMb() {
+function readSingleProcessMemKb(pid, procDir) {
+  // Prefer Proportional Set Size (Pss) from smaps_rollup so shared Firefox libraries
+  // (e.g. libxul.so mapped across multiple helper processes) are not over-counted.
   try {
-    const selfMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
-    const status = readFileSync('/proc/self/status', 'utf8');
-    const m = status.match(/VmRSS:\s+(\d+)\s+kB/);
-    return m ? Math.round(Number(m[1]) / 1024) : selfMb;
+    const smaps = readFileSync(join(procDir, String(pid), 'smaps_rollup'), 'utf8');
+    const pssMatch = smaps.match(/^Pss:\s+(\d+)\s+kB/m);
+    if (pssMatch) return Number(pssMatch[1]) || 0;
+    const rssMatch = smaps.match(/^Rss:\s+(\d+)\s+kB/m);
+    if (rssMatch) return Number(rssMatch[1]) || 0;
+  } catch {}
+  try {
+    const status = readFileSync(join(procDir, String(pid), 'status'), 'utf8');
+    const vmRss = status.match(/^VmRSS:\s+(\d+)\s+kB/m);
+    if (vmRss) return Number(vmRss[1]) || 0;
+  } catch {}
+  return 0;
+}
+
+export function readProcessTreeMemoryMb(rootPid = process.pid, procDir = '/proc') {
+  const fallbackSelfMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+  try {
+    const entries = readdirSync(procDir);
+    const childrenByPpid = new Map();
+    const stateByPid = new Map();
+    let rootFound = false;
+
+    for (const name of entries) {
+      if (!/^\d+$/.test(name)) continue;
+      const pid = Number(name);
+      let statText = '';
+      try {
+        statText = readFileSync(join(procDir, name, 'stat'), 'utf8');
+      } catch {
+        continue;
+      }
+      const rparen = statText.lastIndexOf(')');
+      if (rparen === -1) continue;
+      const rest = statText.slice(rparen + 2).trim().split(/\s+/);
+      const state = rest[0] || '';
+      const ppid = Number(rest[1]);
+      if (!Number.isFinite(ppid)) continue;
+      stateByPid.set(pid, state);
+      if (pid === rootPid) rootFound = true;
+      let list = childrenByPpid.get(ppid);
+      if (!list) {
+        list = [];
+        childrenByPpid.set(ppid, list);
+      }
+      list.push(pid);
+    }
+
+    if (!rootFound) {
+      return { totalMb: fallbackSelfMb, nodeMb: fallbackSelfMb, browserMb: 0, processCount: 1 };
+    }
+
+    const queue = [rootPid];
+    const visited = new Set([rootPid]);
+    let nodeKb = 0;
+    let browserKb = 0;
+    let processCount = 0;
+
+    while (queue.length > 0) {
+      const pid = queue.shift();
+      const state = stateByPid.get(pid) || '';
+      if (state !== 'Z') {
+        const kb = readSingleProcessMemKb(pid, procDir);
+        if (pid === rootPid) {
+          nodeKb += kb;
+        } else {
+          browserKb += kb;
+        }
+        processCount++;
+      }
+      const kids = childrenByPpid.get(pid);
+      if (kids) {
+        for (const kid of kids) {
+          if (!visited.has(kid)) {
+            visited.add(kid);
+            queue.push(kid);
+          }
+        }
+      }
+    }
+
+    const nodeMb = nodeKb > 0 ? Math.round(nodeKb / 1024) : fallbackSelfMb;
+    const browserMb = Math.round(browserKb / 1024);
+    return {
+      totalMb: nodeMb + browserMb,
+      nodeMb,
+      browserMb,
+      processCount: Math.max(1, processCount),
+    };
   } catch {
-    return Math.round(process.memoryUsage().rss / (1024 * 1024));
+    return { totalMb: fallbackSelfMb, nodeMb: fallbackSelfMb, browserMb: 0, processCount: 1 };
   }
+}
+
+function readLinuxTreeRssMb() {
+  return readProcessTreeMemoryMb().totalMb;
 }
 
 export class XBridgeEngine {
@@ -478,6 +568,11 @@ export class XBridgeEngine {
     this.feedPollIntervalSec = Math.max(45, Number(opts.feedPollIntervalSec) || 60);
     this.pushPollIntervalSec = Math.max(30, Number(opts.pushPollIntervalSec) || 60);
     this.maxBrowserRssMb = Math.max(300, Number(opts.maxBrowserRssMb) || 650);
+    const rawIdleSec = opts.browserIdleSleepSec;
+    this.browserIdleSleepMs =
+      rawIdleSec === 0 || rawIdleSec === '0'
+        ? 0
+        : Math.max(30, Number(rawIdleSec) || 300) * 1000;
 
     this.browser = null;
     this.context = null;
@@ -488,6 +583,7 @@ export class XBridgeEngine {
     this.waiters = [];
     this.startedAt = Date.now();
     this.lastActivityAt = Date.now();
+    this.lastBrowserUseAt = 0;
     this.lastFeedPollAt = 0;
     this.lastPushPollAt = 0;
     this.lastOwnProfileWarmAt = 0;
@@ -495,6 +591,7 @@ export class XBridgeEngine {
     this.feedPollTick = 0;
     this.lastError = '';
     this.browserRestarts = 0;
+    this.browserIdleSleeps = 0;
     this.feedPollTimer = null;
     this.pushPollTimer = null;
     this.watchdogTimer = null;
@@ -607,6 +704,13 @@ export class XBridgeEngine {
         throw err;
       } finally {
         if (timer) clearTimeout(timer);
+        if (
+          taskName !== 'watchdogIdleSleep' &&
+          taskName !== 'watchdogRestart' &&
+          (this.context || this.browser)
+        ) {
+          this.lastBrowserUseAt = Date.now();
+        }
         this.busy = false;
       }
     };
@@ -622,6 +726,7 @@ export class XBridgeEngine {
     this.page = null;
     this.context = null;
     this.browser = null;
+    this.lastBrowserUseAt = 0;
     if (this.browserCoordinator) {
       this.browserCoordinator.releaseIfOwner(this.accountId);
     }
@@ -896,6 +1001,7 @@ export class XBridgeEngine {
 
   async ensurePage() {
     if (this.page && !this.page.isClosed()) {
+      this.lastBrowserUseAt = Date.now();
       return this.page;
     }
     await this.closeBrowser();
@@ -954,6 +1060,7 @@ export class XBridgeEngine {
     this.page.on('response', (resp) => {
       this.handleNetworkResponse(resp).catch(() => {});
     });
+    this.lastBrowserUseAt = Date.now();
     return this.page;
   }
 
@@ -5614,16 +5721,57 @@ export class XBridgeEngine {
     }
   }
 
-  async runMemoryWatchdog() {
+  async runMemoryWatchdog(opts = {}) {
     this.store.enforceStorageBudget();
-    if (this.busy || !this.browser) return;
-    const rssMb = readLinuxTreeRssMb();
-    if (rssMb > this.maxBrowserRssMb) {
+    const hasBrowser = Boolean(this.browser || this.context);
+    if (this.busy || this.cloudLogin || !hasBrowser) return { action: 'none' };
+
+    const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+    const readMem = typeof opts.memReader === 'function' ? opts.memReader : () => readProcessTreeMemoryMb();
+
+    // 1. Auto-sleep idle Firefox after browserIdleSleepMs (default 5 min) so pure-HTTP idle RAM stays low.
+    if (
+      this.browserIdleSleepMs > 0 &&
+      this.lastBrowserUseAt > 0 &&
+      nowMs - this.lastBrowserUseAt >= this.browserIdleSleepMs
+    ) {
+      let slept = false;
+      await this.withLock('watchdogIdleSleep', async () => {
+        if (!this.browser && !this.context) return;
+        const checkNow = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+        if (this.lastBrowserUseAt > 0 && checkNow - this.lastBrowserUseAt < this.browserIdleSleepMs) return;
+        const idleSec = Math.round((checkNow - this.lastBrowserUseAt) / 1000);
+        await this.closeBrowser();
+        this.browserIdleSleeps++;
+        slept = true;
+        console.log(
+          `[qwitter-bridge] idle sleep closed Firefox (account=${this.accountId}, idle=${idleSec}s, sleeps=${this.browserIdleSleeps})`
+        );
+      }).catch(() => {});
+      if (slept) return { action: 'idle_sleep' };
+    }
+
+    // 2. Hard process-tree PSS/RSS guard across Node + Playwright + all Firefox child processes.
+    const mem = readMem();
+    const browserMb = Number(mem?.browserMb ?? 0);
+    const totalMb = Number(mem?.totalMb ?? 0);
+    const exceedsBrowserCap = browserMb > this.maxBrowserRssMb;
+    const exceedsTotalCap = browserMb === 0 && totalMb > this.maxBrowserRssMb + 300;
+    if (exceedsBrowserCap || exceedsTotalCap || totalMb > this.maxBrowserRssMb + 450) {
+      let restarted = false;
       await this.withLock('watchdogRestart', async () => {
+        if (!this.browser && !this.context) return;
         await this.closeBrowser();
         this.browserRestarts++;
+        restarted = true;
+        console.log(
+          `[qwitter-bridge] memory watchdog recycled Firefox (account=${this.accountId}, browserMb=${browserMb}, totalMb=${totalMb}, cap=${this.maxBrowserRssMb}, restarts=${this.browserRestarts})`
+        );
       }).catch(() => {});
+      if (restarted) return { action: 'rss_restart', mem };
     }
+
+    return { action: 'none', mem };
   }
 
   getStatus() {
@@ -5638,19 +5786,31 @@ export class XBridgeEngine {
       (qidTokens.idToken && (qidTokens.expiresAtMs === 0 || qidTokens.expiresAtMs > Date.now()))
     );
     const gqlCount = Object.keys(this.store.getGraphqlEndpoints()).length;
+    const mem = readProcessTreeMemoryMb();
+    const browserRunning = Boolean((this.browser || this.context) && this.page && !this.page.isClosed());
+    const browserIdleSec =
+      browserRunning && this.lastBrowserUseAt > 0
+        ? Math.max(0, Math.floor((Date.now() - this.lastBrowserUseAt) / 1000))
+        : 0;
     return {
       ok: true,
       service: 'qwitter-bridge',
-      version: '1.6.5',
+      version: '1.6.6',
       accountId: this.accountId,
       domain: String(process.env.BRIDGE_DOMAIN || '').trim(),
       httpsConfigured: Boolean(String(process.env.BRIDGE_DOMAIN || '').trim()),
       uptimeSec: Math.floor((Date.now() - this.startedAt) / 1000),
-      nodeRssMb: readLinuxTreeRssMb(),
+      nodeRssMb: mem.totalMb,
+      selfRssMb: mem.nodeMb,
+      browserRssMb: mem.browserMb,
+      processCount: mem.processCount,
       dbSizeMb: Number((this.store.getDbSizeBytes() / (1024 * 1024)).toFixed(2)),
       gqlEndpointsCached: gqlCount,
-      browserRunning: Boolean((this.browser || this.context) && this.page && !this.page.isClosed()),
+      browserRunning,
       browserRestarts: this.browserRestarts,
+      browserIdleSleeps: this.browserIdleSleeps,
+      browserIdleSleepSec: Math.round(this.browserIdleSleepMs / 1000),
+      browserIdleSec,
       busy: this.busy,
       session: {
         signedIn: Boolean(meta.signedIn),

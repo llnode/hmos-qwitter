@@ -76,6 +76,8 @@ export class AccountManager {
     this.qidVerifyCache = new Map();
     this.healIdentitiesPromise = null;
     this.lastIdentityHealAt = 0;
+    this.maintenanceTimer = null;
+    this.maintenanceStartupTimer = null;
 
     this.registry = this.loadOrBootstrapRegistry();
     this.rootEngine = this.createEngineForEntry(
@@ -426,6 +428,37 @@ export class AccountManager {
     if (this.hasAccountsNeedingIdentityHeal()) {
       this.healMissingAccountIdentities().catch(() => {});
     }
+    if (this.maintenanceStartupTimer) clearTimeout(this.maintenanceStartupTimer);
+    if (this.maintenanceTimer) clearInterval(this.maintenanceTimer);
+    // Global maintenance across ALL accounts (default AND non-default):
+    // truncates SQLite WAL files and enforces idle Firefox sleep / RSS caps everywhere.
+    this.maintenanceStartupTimer = setTimeout(() => {
+      this.maintenanceStartupTimer = null;
+      this.runGlobalMaintenance().catch(() => {});
+    }, 5000);
+    this.maintenanceTimer = setInterval(() => {
+      this.runGlobalMaintenance().catch(() => {});
+    }, 60 * 1000);
+  }
+
+  async runGlobalMaintenance(opts = {}) {
+    const seenEngines = new Set();
+    const seenStores = new Set();
+    const allEngines = [...this.engines.values(), this.rootEngine];
+    for (const eng of allEngines) {
+      if (!eng || seenEngines.has(eng)) continue;
+      seenEngines.add(eng);
+      if (eng.store) seenStores.add(eng.store);
+      await eng.runMemoryWatchdog(opts).catch(() => {});
+    }
+    const allStores = [...this.stores.values(), this.rootStore];
+    for (const st of allStores) {
+      if (!st || seenStores.has(st)) continue;
+      seenStores.add(st);
+      try {
+        st.enforceStorageBudget();
+      } catch {}
+    }
   }
 
   syncActiveScheduler() {
@@ -742,6 +775,14 @@ export class AccountManager {
   }
 
   async shutdown() {
+    if (this.maintenanceStartupTimer) {
+      clearTimeout(this.maintenanceStartupTimer);
+      this.maintenanceStartupTimer = null;
+    }
+    if (this.maintenanceTimer) {
+      clearInterval(this.maintenanceTimer);
+      this.maintenanceTimer = null;
+    }
     const seen = new Set();
     for (const eng of this.engines.values()) {
       if (seen.has(eng)) continue;

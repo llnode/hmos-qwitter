@@ -215,7 +215,7 @@ else
     if [ "$SCRIPT_DIR" != "$INSTALL_DIR" ]; then
       log "从本地目录复制服务端代码至 $INSTALL_DIR…"
       $SUDO cp -r "$SCRIPT_DIR/src" "$SCRIPT_DIR/shared" "$SCRIPT_DIR/Dockerfile" "$SCRIPT_DIR/package.json" \
-        "$SCRIPT_DIR/docker-compose.yml" "$SCRIPT_DIR/docker-compose.https.yml" "$SCRIPT_DIR/Caddyfile" "$INSTALL_DIR/"
+        "$SCRIPT_DIR/docker-compose.yml" "$SCRIPT_DIR/docker-compose.https.yml" "$SCRIPT_DIR/Caddyfile" "$SCRIPT_DIR/install.sh" "$INSTALL_DIR/"
     fi
   else
     log "正在从 GitHub 拉取最新 Qwitter Bridge 源码…"
@@ -228,7 +228,7 @@ else
       fail "未能从仓库归档中找到 bridge/ 目录。"
     fi
     $SUDO cp -r "$SRC_BRIDGE/src" "$SRC_BRIDGE/shared" "$SRC_BRIDGE/Dockerfile" "$SRC_BRIDGE/package.json" \
-      "$SRC_BRIDGE/docker-compose.yml" "$SRC_BRIDGE/docker-compose.https.yml" "$SRC_BRIDGE/Caddyfile" "$INSTALL_DIR/"
+      "$SRC_BRIDGE/docker-compose.yml" "$SRC_BRIDGE/docker-compose.https.yml" "$SRC_BRIDGE/Caddyfile" "$SRC_BRIDGE/install.sh" "$INSTALL_DIR/"
     rm -rf "$TMP_DIR"
     trap - EXIT
   fi
@@ -293,6 +293,9 @@ fi
 if [ "$UPGRADE_SERVICE" != "1" ] || ! $SUDO grep -qE '^MAX_BROWSER_RSS_MB=' "$ENV_FILE" 2>/dev/null; then
   upsert_env "MAX_BROWSER_RSS_MB" "650"
 fi
+if [ "$UPGRADE_SERVICE" != "1" ] || ! $SUDO grep -qE '^BROWSER_IDLE_SLEEP_SEC=' "$ENV_FILE" 2>/dev/null; then
+  upsert_env "BROWSER_IDLE_SLEEP_SEC" "300"
+fi
 
 if [ -n "$DOMAIN" ]; then
   upsert_env "BRIDGE_DOMAIN" "$DOMAIN"
@@ -355,9 +358,9 @@ if [ "$LOCAL_OK" != "1" ]; then
 fi
 log "qwitter-bridge 核心服务已就绪。"
 
-log "自动清理悬空 Docker 镜像与 24 小时前构建缓存…"
+log "自动清理悬空 Docker 镜像与多余构建缓存（保留最近 512MB）…"
 $SUDO docker image prune -f >/dev/null 2>&1 || true
-$SUDO docker builder prune -f --filter "until=24h" >/dev/null 2>&1 || true
+$SUDO docker builder prune -f --keep-storage=512mb >/dev/null 2>&1 || $SUDO docker builder prune -f --filter "until=24h" >/dev/null 2>&1 || true
 
 HTTPS_VERIFIED="false"
 SERVER_URL="http://${PUBLIC_IP:-127.0.0.1}:${PORT}"

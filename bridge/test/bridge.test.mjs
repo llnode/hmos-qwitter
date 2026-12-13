@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BridgeStore, compactPayload, decodePayload, encodePayload } from '../src/store.mjs';
@@ -20,7 +20,7 @@ import {
 } from '../src/translator.mjs';
 import { classifyCloudLoginDom } from '../src/cloudLoginState.mjs';
 import { AccountManager, SharedBrowserCoordinator, normalizeAccountId } from '../src/accountManager.mjs';
-import { probeXCookiesIdentity } from '../src/xEngine.mjs';
+import { XBridgeEngine, probeXCookiesIdentity, readProcessTreeMemoryMb } from '../src/xEngine.mjs';
 import {
   resolveActiveAppDir,
   rollbackLiveApp,
@@ -1716,4 +1716,156 @@ test('v1.6.5: DM conv ID validation, emoji variation normalization, XChat UUID &
   assert.equal(res.messages[0].reactions[0].emoji, '❤️');
   assert.equal(res.messages[0].reactions[0].count, 2);
   assert.equal(res.messages[0].reactions[0].mine, true);
+});
+
+test('v1.6.6: process-tree PSS/RSS reader, persistent-context watchdog, idle Firefox sleep, global multi-account WAL truncation & deploy scripts', async () => {
+  // 1. Mock Linux /proc process tree: Node(100) -> Firefox(200) -> Socket Process(201), Utility(202), Zombie(203); Unrelated(999)
+  const procDir = mkdtempSync(join(tmpdir(), 'qwb-proc-'));
+  try {
+    const mkProc = (pid, comm, state, ppid, smaps, status) => {
+      const dir = join(procDir, String(pid));
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'stat'), `${pid} (${comm}) ${state} ${ppid} 1 1 0 -1 0 0 0\n`);
+      if (smaps !== null) writeFileSync(join(dir, 'smaps_rollup'), smaps);
+      if (status !== null) writeFileSync(join(dir, 'status'), status);
+    };
+    mkProc(100, 'node', 'S', 1, 'Rss: 220000 kB\nPss: 184320 kB\n', 'VmRSS: 220000 kB\n');
+    mkProc(200, 'firefox', 'S', 100, 'Rss: 500000 kB\nPss: 307200 kB\n', 'VmRSS: 500000 kB\n');
+    mkProc(201, 'Socket Process', 'S', 200, null, 'VmRSS: 102400 kB\n'); // VmRSS fallback + space in comm
+    mkProc(202, 'Utility (Audio)', 'S', 200, 'Pss: 51200 kB\n', 'VmRSS: 90000 kB\n'); // nested parens in comm
+    mkProc(203, 'RDD Process', 'Z', 200, 'Pss: 999999 kB\n', 'VmRSS: 999999 kB\n'); // zombie ignored
+    mkProc(999, 'caddy', 'S', 1, 'Pss: 400000 kB\n', 'VmRSS: 400000 kB\n'); // unrelated process ignored
+
+    const mem = readProcessTreeMemoryMb(100, procDir);
+    assert.equal(mem.nodeMb, 180);
+    assert.equal(mem.browserMb, 450); // 300 + 100 + 50
+    assert.equal(mem.totalMb, 630);
+    assert.equal(mem.processCount, 4); // excludes zombie 203 & unrelated 999
+  } finally {
+    rmSync(procDir, { recursive: true, force: true });
+  }
+
+  // 2. XBridgeEngine watchdog: persistent context (browser === null) RSS recycle + idle sleep + cloudLogin/busy guards
+  const engDir = mkdtempSync(join(tmpdir(), 'qwb-wd-'));
+  const engStore = new BridgeStore(engDir);
+  try {
+    const engine = new XBridgeEngine(engStore, {
+      accountId: 'primary',
+      maxBrowserRssMb: 600,
+      browserIdleSleepSec: 300,
+    });
+    let closedCount = 0;
+    const attachMockPersistentContext = (usedAt) => {
+      engine.browser = null; // Playwright launchPersistentContext leaves context.browser() null or separate
+      engine.context = { async close() { closedCount++; } };
+      engine.page = { isClosed: () => false, async close() {} };
+      engine.lastBrowserUseAt = usedAt;
+    };
+
+    // (a) Active cloudLogin prevents watchdog from closing browser
+    attachMockPersistentContext(1000);
+    engine.cloudLogin = { id: 'cl1' };
+    const rCloud = await engine.runMemoryWatchdog({
+      nowMs: 1000 + 400_000,
+      memReader: () => ({ totalMb: 1200, nodeMb: 200, browserMb: 1000, processCount: 5 }),
+    });
+    assert.equal(rCloud.action, 'none');
+    assert.equal(closedCount, 0);
+    engine.cloudLogin = null;
+
+    // (b) Idle sleep triggers when idle >= 300s even with low RSS
+    const rIdle = await engine.runMemoryWatchdog({
+      nowMs: 1000 + 301_000,
+      memReader: () => ({ totalMb: 400, nodeMb: 150, browserMb: 250, processCount: 4 }),
+    });
+    assert.equal(rIdle.action, 'idle_sleep');
+    assert.equal(closedCount, 1);
+    assert.equal(engine.context, null);
+    assert.equal(engine.browserIdleSleeps, 1);
+
+    // (c) RSS cap triggers recycle on persistent context even when recently used (not idle)
+    attachMockPersistentContext(10_000);
+    const rRss = await engine.runMemoryWatchdog({
+      nowMs: 10_000 + 30_000,
+      memReader: () => ({ totalMb: 860, nodeMb: 180, browserMb: 680, processCount: 6 }),
+    });
+    assert.equal(rRss.action, 'rss_restart');
+    assert.equal(closedCount, 2);
+    assert.equal(engine.context, null);
+    assert.equal(engine.browserRestarts, 1);
+
+    // (d) browserIdleSleepSec: 0 disables idle sleep while preserving RSS guard
+    const noSleepEngine = new XBridgeEngine(engStore, {
+      accountId: 'nosleep',
+      maxBrowserRssMb: 600,
+      browserIdleSleepSec: 0,
+    });
+    let noSleepClosed = 0;
+    noSleepEngine.context = { async close() { noSleepClosed++; } };
+    noSleepEngine.page = { isClosed: () => false, async close() {} };
+    noSleepEngine.lastBrowserUseAt = 1000;
+    const rNoSleep = await noSleepEngine.runMemoryWatchdog({
+      nowMs: 1000 + 9_999_999,
+      memReader: () => ({ totalMb: 450, nodeMb: 150, browserMb: 300, processCount: 4 }),
+    });
+    assert.equal(rNoSleep.action, 'none');
+    assert.equal(noSleepClosed, 0);
+    await engine.shutdown();
+    await noSleepEngine.shutdown();
+  } finally {
+    engStore.close();
+    rmSync(engDir, { recursive: true, force: true });
+  }
+
+  // 3. AccountManager global maintenance truncates SQLite WAL AND sleeps Firefox on non-default accounts
+  const amDir = mkdtempSync(join(tmpdir(), 'qwb-am-wal-'));
+  const am = new AccountManager(amDir, { browserIdleSleepSec: 300 });
+  try {
+    const primaryEng = am.ensureAccountEngine('primary');
+    primaryEng.store.setSessionMeta({ signedIn: true, handle: 'alpha' });
+    am.registry.accounts = [
+      { id: 'primary', handle: 'alpha', legacyRoot: true, addedAt: 1 },
+      { id: 'beta', handle: 'beta', legacyRoot: false, addedAt: 2 },
+    ];
+    am.registry.defaultAccountId = 'beta';
+    am.saveRegistry();
+    const betaEng = am.ensureAccountEngine('beta');
+    am.syncActiveScheduler();
+
+    // Write enough rows into non-default account (primary) to grow its WAL file
+    for (let i = 0; i < 40; i++) {
+      primaryEng.store.setKv(`wal_test_${i}`, 'x'.repeat(2048));
+    }
+    const walPath = `${primaryEng.store.dbPath}-wal`;
+    const walBefore = statSync(walPath).size;
+    assert.ok(walBefore > 0, 'non-default account should have non-empty WAL before maintenance');
+
+    // Also attach an idle Firefox context on non-default account
+    let primaryClosed = 0;
+    primaryEng.context = { async close() { primaryClosed++; } };
+    primaryEng.page = { isClosed: () => false, async close() {} };
+    primaryEng.lastBrowserUseAt = 1000;
+
+    await am.runGlobalMaintenance({
+      nowMs: 1000 + 305_000,
+      memReader: () => ({ totalMb: 400, nodeMb: 150, browserMb: 250, processCount: 4 }),
+    });
+
+    const walAfter = statSync(walPath).size;
+    assert.equal(walAfter, 0, 'global maintenance must truncate non-default account WAL to 0 bytes');
+    assert.equal(primaryClosed, 1, 'global maintenance must idle-sleep non-default account Firefox');
+    assert.equal(betaEng.getStatus().version, '1.6.6');
+  } finally {
+    await am.shutdown();
+    rmSync(amDir, { recursive: true, force: true });
+  }
+
+  // 4. Static checks on docker-compose.yml & install.sh
+  const composeTxt = readFileSync(new URL('../docker-compose.yml', import.meta.url), 'utf8');
+  assert.match(composeTxt, /^\s*init:\s*true\s*$/m);
+  assert.match(composeTxt, /BROWSER_IDLE_SLEEP_SEC=\$\{BROWSER_IDLE_SLEEP_SEC:-300\}/);
+  const installTxt = readFileSync(new URL('../install.sh', import.meta.url), 'utf8');
+  assert.match(installTxt, /upsert_env "BROWSER_IDLE_SLEEP_SEC" "300"/);
+  assert.match(installTxt, /docker builder prune -f --keep-storage=512mb/);
+  assert.match(installTxt, /\$SRC_BRIDGE\/install\.sh/);
 });

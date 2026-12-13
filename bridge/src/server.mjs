@@ -20,7 +20,7 @@ const BAKED_DIR = resolve(process.env.QWITTER_BAKED_DIR || resolve(__dirname, '.
 const OTA_CAPABLE = process.env.QWITTER_OTA_SUPERVISED === '1';
 const OTA_ACTIVE = process.env.QWITTER_OTA_ACTIVE === '1';
 const BRIDGE_TOKEN = String(process.env.BRIDGE_TOKEN || '').trim();
-const BRIDGE_VERSION = '1.6.5';
+const BRIDGE_VERSION = '1.6.6';
 let otaUpgradeInProgress = false;
 
 if (!BRIDGE_TOKEN || BRIDGE_TOKEN.length < 16) {
@@ -33,6 +33,7 @@ const accountManager = new AccountManager(DATA_DIR, {
   feedPollIntervalSec: Number(process.env.FEED_POLL_INTERVAL_SEC || 60),
   pushPollIntervalSec: Number(process.env.PUSH_POLL_INTERVAL_SEC || 60),
   maxBrowserRssMb: Number(process.env.MAX_BROWSER_RSS_MB || 650),
+  browserIdleSleepSec: process.env.BROWSER_IDLE_SLEEP_SEC ?? 300,
 });
 accountManager.startSchedulers();
 

@@ -1,4 +1,4 @@
-# Qwitter Personal Relay Bridge (`qwitter-bridge` v1.6.5)
+# Qwitter Personal Relay Bridge (`qwitter-bridge` v1.6.6)
 
 Self-hosted personal X relay, multi-account isolator, cloud browser translator, and 24/7 Q Push daemon for **Qwitter (HarmonyOS)**.
 Runs on your own Linux VPS with **no paid X Developer API required** — combining pure HTTP GraphQL fast paths, an on-demand Playwright Firefox session, compressed SQLite storage, Caddy automatic HTTPS, and zero-SSH Cloud API OTA self-updates.
@@ -11,7 +11,7 @@ Runs on your own Linux VPS with **no paid X Developer API required** — combini
 - **Full Cloud Interactions & E2EE DM Support**: Likes, reposts, bookmarks, compose/reply/quote (with photo/video upload), delete, follow/unfollow, mute/block, DM send/media/reactions/delete/read-receipts, XChat E2EE PIN unlock, and full DM history backfill.
 - **Cloud Browser Translation**: Translates non-target-language tweets via headless browser with SQLite caching.
 - **Zero-SSH Cloud API OTA Updates (`bootstrap.mjs` + `POST /api/v1/system/upgrade`)**: Validates uploaded tarballs, enforces dependency compatibility, runs `node --check` on every `.mjs` module before atomic swap into `/data/live-app`, hot-reloads in ~300 ms, and auto-rolls back if a new release crashes within 8 seconds.
-- **Slim Footprint**: Minimal `node:22-bookworm-slim` + Firefox-only image (~80% smaller than full Playwright images), SQLite payload compaction + deflate compression, and automatic table row caps keeping storage well under 1 GB.
+- **Slim & Self-Healing Footprint**: Minimal `node:22-bookworm-slim` + Firefox-only image (~80% smaller than full Playwright images), `init: true` zombie-process reaping, automatic idle Firefox sleep (`BROWSER_IDLE_SLEEP_SEC=300`) + process-tree PSS/RSS watchdog, multi-account SQLite WAL truncation, payload deflate compression, and automatic host build-cache pruning (`--keep-storage=512mb`).
 
 ## One-Click Standalone Deployment (Terminal)
 
