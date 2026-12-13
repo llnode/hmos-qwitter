@@ -1,0 +1,671 @@
+import { mkdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+export const FEED_MAX_POSTS_PER_TAB = 4000;
+export const NOTIF_MAX_PER_TAB = 2000;
+export const PUSH_LOG_MAX = 500;
+export const THREADS_MAX = 300;
+export const PROFILES_MAX = 300;
+export const OWN_PROFILE_TAB_MAX = 400;
+export const OTHER_PROFILE_TAB_MAX = 120;
+export const DM_CONVS_MAX = 200;
+export const DM_MSGS_PER_CONV_MAX = 500;
+export const DB_MAX_BYTES_GUARD = 900 * 1024 * 1024; // Keep SQLite strictly under 1 GB
+
+const DEFAULT_PUSH_CONFIG = {
+  enabled: false,
+  provider: 'qpush', // 'qpush' | 'meow' | 'webhook'
+  qpushBase: 'https://push.qabc.net',
+  qpushKey: '',
+  qpushMode: 'auto', // 'auto' | 'qid' | 'key'
+  qidSub: '',
+  qidEmail: '',
+  qidName: '',
+  meowNick: '',
+  webhookUrl: '',
+  pollIntervalSec: 60,
+  notifyMentionsReplies: true,
+  notifyLikesReposts: false,
+  notifyFollows: true,
+  notifyDms: true,
+};
+
+export class BridgeStore {
+  constructor(dataDir) {
+    this.dataDir = dataDir;
+    mkdirSync(dataDir, { recursive: true });
+    this.dbPath = join(dataDir, 'qwitter-bridge.sqlite');
+    this.db = new DatabaseSync(this.dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
+    this.initSchema();
+  }
+
+  initSchema() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS kv (
+        k TEXT PRIMARY KEY,
+        v TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS feed_posts (
+        tab INTEGER NOT NULL,
+        post_id TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        created_at_ms INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (tab, post_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_feed_tab_pos ON feed_posts(tab, position);
+
+      CREATE TABLE IF NOT EXISTS notifications (
+        tab INTEGER NOT NULL,
+        notif_id TEXT NOT NULL,
+        timestamp_ms INTEGER NOT NULL DEFAULT 0,
+        pushed INTEGER NOT NULL DEFAULT 0,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (tab, notif_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_notif_tab_ts ON notifications(tab, timestamp_ms DESC);
+
+      CREATE TABLE IF NOT EXISTS dm_conversations (
+        conv_id TEXT PRIMARY KEY,
+        sort_ts INTEGER NOT NULL DEFAULT 0,
+        last_snippet TEXT NOT NULL DEFAULT '',
+        pushed_ts INTEGER NOT NULL DEFAULT 0,
+        payload TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS dm_messages (
+        conv_id TEXT NOT NULL,
+        msg_id TEXT NOT NULL,
+        timestamp_ms INTEGER NOT NULL DEFAULT 0,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (conv_id, msg_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_dm_msg_conv_ts ON dm_messages(conv_id, timestamp_ms ASC);
+
+      CREATE TABLE IF NOT EXISTS profiles (
+        handle_lower TEXT PRIMARY KEY,
+        updated_at INTEGER NOT NULL,
+        payload TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS profile_tab_posts (
+        handle_lower TEXT NOT NULL,
+        tab INTEGER NOT NULL,
+        post_id TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        created_at_ms INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (handle_lower, tab, post_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_prof_tab_pos ON profile_tab_posts(handle_lower, tab, position);
+
+      CREATE TABLE IF NOT EXISTS profile_tab_meta (
+        handle_lower TEXT NOT NULL,
+        tab INTEGER NOT NULL,
+        bottom_cursor TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (handle_lower, tab)
+      );
+
+      CREATE TABLE IF NOT EXISTS threads (
+        tweet_id TEXT PRIMARY KEY,
+        updated_at INTEGER NOT NULL,
+        payload TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS push_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        ok INTEGER NOT NULL,
+        detail TEXT NOT NULL
+      );
+    `);
+  }
+
+  getKv(key, fallback = null) {
+    const row = this.db.prepare('SELECT v FROM kv WHERE k = ?').get(key);
+    if (!row) return fallback;
+    try {
+      return JSON.parse(row.v);
+    } catch {
+      return fallback;
+    }
+  }
+
+  setKv(key, value) {
+    const now = Date.now();
+    this.db.prepare(`
+      INSERT INTO kv (k, v, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at
+    `).run(key, JSON.stringify(value), now);
+  }
+
+  deleteKv(key) {
+    this.db.prepare('DELETE FROM kv WHERE k = ?').run(key);
+  }
+
+  getCookies() {
+    return this.getKv('session_cookies', []);
+  }
+
+  setCookies(cookies) {
+    this.setKv('session_cookies', Array.isArray(cookies) ? cookies : []);
+  }
+
+  getSessionMeta() {
+    return this.getKv('session_meta', {
+      signedIn: false,
+      handle: '',
+      name: '',
+      avatar: '',
+      syncedAt: 0,
+      lastVerifiedAt: 0,
+    });
+  }
+
+  setSessionMeta(meta) {
+    const cur = this.getSessionMeta();
+    this.setKv('session_meta', { ...cur, ...meta });
+  }
+
+  clearSession() {
+    this.deleteKv('session_cookies');
+    this.setKv('session_meta', {
+      signedIn: false,
+      handle: '',
+      name: '',
+      avatar: '',
+      syncedAt: 0,
+      lastVerifiedAt: 0,
+    });
+    this.db.exec(`
+      DELETE FROM feed_posts;
+      DELETE FROM notifications;
+      DELETE FROM dm_conversations;
+      DELETE FROM dm_messages;
+      DELETE FROM profile_tab_posts;
+      DELETE FROM profile_tab_meta;
+    `);
+  }
+
+  // ── GraphQL Auto-Captured QueryId / Features Registry ───────────────
+  getGraphqlEndpoints() {
+    const map = this.getKv('gql_endpoints', {});
+    return map && typeof map === 'object' ? map : {};
+  }
+
+  saveGraphqlEndpoint(opName, entry) {
+    if (!opName || !entry || !entry.queryId) return;
+    const all = this.getGraphqlEndpoints();
+    const prev = all[opName] || {};
+    all[opName] = {
+      op: entry.op || prev.op || opName,
+      queryId: String(entry.queryId),
+      method: entry.method || prev.method || 'GET',
+      features: entry.features || prev.features || null,
+      fieldToggles: entry.fieldToggles || prev.fieldToggles || null,
+      sampleVariables: entry.sampleVariables || prev.sampleVariables || null,
+      updatedAt: Date.now(),
+    };
+    this.setKv('gql_endpoints', all);
+  }
+
+  deleteGraphqlEndpoint(opName) {
+    if (!opName) return;
+    const all = this.getGraphqlEndpoints();
+    if (all[opName]) {
+      delete all[opName];
+      this.setKv('gql_endpoints', all);
+    }
+  }
+
+  // ── QID Push Tokens (stored separately so GET /push/config never leaks secrets) ──
+  getQidPushTokens() {
+    return this.getKv('qid_push_tokens', {
+      sub: '',
+      email: '',
+      name: '',
+      idToken: '',
+      accessToken: '',
+      refreshToken: '',
+      expiresAtMs: 0,
+      updatedAt: 0,
+    });
+  }
+
+  setQidPushTokens(patch) {
+    const cur = this.getQidPushTokens();
+    const next = {
+      ...cur,
+      ...(patch && typeof patch === 'object' ? patch : {}),
+      updatedAt: Date.now(),
+    };
+    this.setKv('qid_push_tokens', next);
+    if (next.sub) {
+      const cfg = this.getPushConfig();
+      this.setKv('push_config', {
+        ...cfg,
+        qidSub: next.sub,
+        qidEmail: next.email || cfg.qidEmail || '',
+        qidName: next.name || cfg.qidName || '',
+      });
+    }
+    return next;
+  }
+
+  clearQidPushTokens() {
+    this.deleteKv('qid_push_tokens');
+    const cfg = this.getPushConfig();
+    this.setKv('push_config', { ...cfg, qidSub: '', qidEmail: '', qidName: '' });
+  }
+
+  getPushConfig() {
+    const saved = this.getKv('push_config', {});
+    return { ...DEFAULT_PUSH_CONFIG, ...(saved && typeof saved === 'object' ? saved : {}) };
+  }
+
+  setPushConfig(patch) {
+    const next = { ...this.getPushConfig(), ...(patch && typeof patch === 'object' ? patch : {}) };
+    next.enabled = !!next.enabled;
+    next.provider = ['qpush', 'meow', 'webhook'].includes(next.provider) ? next.provider : 'qpush';
+    next.qpushMode = ['auto', 'qid', 'key'].includes(next.qpushMode) ? next.qpushMode : 'auto';
+    next.qpushBase = String(next.qpushBase || 'https://push.qabc.net').trim().replace(/\/+$/, '');
+    next.qpushKey = String(next.qpushKey || '').trim();
+    next.qidSub = String(next.qidSub || '').trim();
+    next.qidEmail = String(next.qidEmail || '').trim();
+    next.qidName = String(next.qidName || '').trim();
+    next.meowNick = String(next.meowNick || '').trim();
+    next.webhookUrl = String(next.webhookUrl || '').trim();
+    next.pollIntervalSec = Math.max(30, Math.min(3600, Number(next.pollIntervalSec) || 60));
+    next.notifyMentionsReplies = next.notifyMentionsReplies !== false;
+    next.notifyLikesReposts = !!next.notifyLikesReposts;
+    next.notifyFollows = next.notifyFollows !== false;
+    next.notifyDms = next.notifyDms !== false;
+    this.setKv('push_config', next);
+    return next;
+  }
+
+  // ── Home Feed (up to 4,000 posts per tab) ───────────────────────────
+  getFeedPosts(tab, limit = 80, offset = 0) {
+    const rows = this.db.prepare(
+      'SELECT payload FROM feed_posts WHERE tab = ? ORDER BY position ASC LIMIT ? OFFSET ?'
+    ).all(tab, Math.max(1, Math.min(FEED_MAX_POSTS_PER_TAB, limit)), Math.max(0, offset));
+    const out = [];
+    for (const r of rows) {
+      try { out.push(JSON.parse(r.payload)); } catch {}
+    }
+    return out;
+  }
+
+  getFeedCount(tab) {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM feed_posts WHERE tab = ?').get(tab);
+    return row ? Number(row.cnt) : 0;
+  }
+
+  getFeedUpdatedAt(tab) {
+    const row = this.db.prepare('SELECT MAX(updated_at) AS ts FROM feed_posts WHERE tab = ?').get(tab);
+    return row && row.ts ? Number(row.ts) : 0;
+  }
+
+  getFeedCursor(tab) {
+    return String(this.getKv(`feed_cursor_${tab}`, '') || '');
+  }
+
+  setFeedCursor(tab, cursor) {
+    if (cursor) this.setKv(`feed_cursor_${tab}`, String(cursor));
+  }
+
+  replaceFeedPosts(tab, posts, maxKeep = FEED_MAX_POSTS_PER_TAB) {
+    const now = Date.now();
+    const sliced = posts.slice(0, maxKeep);
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare('DELETE FROM feed_posts WHERE tab = ?').run(tab);
+      const ins = this.db.prepare(`
+        INSERT INTO feed_posts (tab, post_id, position, created_at_ms, updated_at, payload)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `);
+      for (let i = 0; i < sliced.length; i++) {
+        const p = sliced[i];
+        if (!p || !p.id) continue;
+        ins.run(tab, String(p.id), i, Number(p.createdAtMs) || 0, now, JSON.stringify(p));
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  // ── Notifications (up to 2,000 items per tab) ───────────────────────
+  getNotifications(tab, limit = 80) {
+    const rows = this.db.prepare(
+      'SELECT payload FROM notifications WHERE tab = ? ORDER BY timestamp_ms DESC LIMIT ?'
+    ).all(tab, Math.max(1, Math.min(NOTIF_MAX_PER_TAB, limit)));
+    const out = [];
+    for (const r of rows) {
+      try { out.push(JSON.parse(r.payload)); } catch {}
+    }
+    return out;
+  }
+
+  getNotificationsCount(tab = 0) {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM notifications WHERE tab = ?').get(tab);
+    return row ? Number(row.cnt) : 0;
+  }
+
+  upsertNotifications(tab, items, markAllPushed = false) {
+    const newlyInserted = [];
+    const checkStmt = this.db.prepare('SELECT pushed FROM notifications WHERE tab = ? AND notif_id = ?');
+    const upsertStmt = this.db.prepare(`
+      INSERT INTO notifications (tab, notif_id, timestamp_ms, pushed, payload)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(tab, notif_id) DO UPDATE SET
+        timestamp_ms = excluded.timestamp_ms,
+        payload = excluded.payload
+    `);
+    this.db.exec('BEGIN');
+    try {
+      for (const item of items) {
+        if (!item || !item.id) continue;
+        const existing = checkStmt.get(tab, String(item.id));
+        const pushedFlag = markAllPushed ? 1 : (existing ? Number(existing.pushed) : 0);
+        upsertStmt.run(tab, String(item.id), Number(item.timestampMs) || 0, pushedFlag, JSON.stringify(item));
+        if (!existing && !markAllPushed) {
+          newlyInserted.push(item);
+        }
+      }
+      this.db.prepare(`
+        DELETE FROM notifications WHERE tab = ? AND notif_id NOT IN (
+          SELECT notif_id FROM notifications WHERE tab = ? ORDER BY timestamp_ms DESC LIMIT ?
+        )
+      `).run(tab, tab, NOTIF_MAX_PER_TAB);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return newlyInserted;
+  }
+
+  markNotificationPushed(tab, notifId) {
+    this.db.prepare('UPDATE notifications SET pushed = 1 WHERE tab = ? AND notif_id = ?').run(tab, String(notifId));
+  }
+
+  // ── Direct Messages (200 convs × 500 msgs) ──────────────────────────
+  getDmConversations(limit = 60) {
+    const rows = this.db.prepare(
+      'SELECT payload FROM dm_conversations ORDER BY sort_ts DESC LIMIT ?'
+    ).all(Math.max(1, Math.min(DM_CONVS_MAX, limit)));
+    const out = [];
+    for (const r of rows) {
+      try { out.push(JSON.parse(r.payload)); } catch {}
+    }
+    return out;
+  }
+
+  upsertDmConversations(convs, markAllPushed = false) {
+    const newlyUpdated = [];
+    const sel = this.db.prepare('SELECT sort_ts, last_snippet, pushed_ts FROM dm_conversations WHERE conv_id = ?');
+    const ins = this.db.prepare(`
+      INSERT INTO dm_conversations (conv_id, sort_ts, last_snippet, pushed_ts, payload)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(conv_id) DO UPDATE SET
+        sort_ts = excluded.sort_ts,
+        last_snippet = excluded.last_snippet,
+        pushed_ts = MAX(dm_conversations.pushed_ts, excluded.pushed_ts),
+        payload = excluded.payload
+    `);
+    this.db.exec('BEGIN');
+    try {
+      for (const c of convs) {
+        if (!c || !c.id) continue;
+        const prev = sel.get(String(c.id));
+        const sortTs = Number(c.sortTimestampMs) || 0;
+        const snippet = String(c.snippet || '');
+        const pushedTs = markAllPushed ? sortTs : (prev ? Number(prev.pushed_ts) : 0);
+        ins.run(String(c.id), sortTs, snippet, pushedTs, JSON.stringify(c));
+        if (!markAllPushed && c.unread && sortTs > pushedTs && (!prev || prev.last_snippet !== snippet || sortTs > Number(prev.sort_ts))) {
+          newlyUpdated.push(c);
+        }
+      }
+      this.db.prepare(`
+        DELETE FROM dm_conversations WHERE conv_id NOT IN (
+          SELECT conv_id FROM dm_conversations ORDER BY sort_ts DESC LIMIT ?
+        )
+      `).run(DM_CONVS_MAX);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return newlyUpdated;
+  }
+
+  markDmPushed(convId, sortTs) {
+    this.db.prepare('UPDATE dm_conversations SET pushed_ts = ? WHERE conv_id = ?').run(Number(sortTs) || Date.now(), String(convId));
+  }
+
+  getDmMessages(convId, limit = 150) {
+    const rows = this.db.prepare(
+      'SELECT payload FROM dm_messages WHERE conv_id = ? ORDER BY timestamp_ms ASC LIMIT ?'
+    ).all(String(convId), Math.max(1, Math.min(DM_MSGS_PER_CONV_MAX, limit)));
+    const out = [];
+    for (const r of rows) {
+      try { out.push(JSON.parse(r.payload)); } catch {}
+    }
+    return out;
+  }
+
+  upsertDmMessages(convId, messages) {
+    const cid = String(convId);
+    const ins = this.db.prepare(`
+      INSERT INTO dm_messages (conv_id, msg_id, timestamp_ms, payload)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(conv_id, msg_id) DO UPDATE SET
+        timestamp_ms = excluded.timestamp_ms,
+        payload = excluded.payload
+    `);
+    this.db.exec('BEGIN');
+    try {
+      for (const m of messages) {
+        if (!m || !m.id) continue;
+        ins.run(cid, String(m.id), Number(m.timestampMs) || 0, JSON.stringify(m));
+      }
+      this.db.prepare(`
+        DELETE FROM dm_messages WHERE conv_id = ? AND msg_id NOT IN (
+          SELECT msg_id FROM dm_messages WHERE conv_id = ? ORDER BY timestamp_ms DESC LIMIT ?
+        )
+      `).run(cid, cid, DM_MSGS_PER_CONV_MAX);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  // ── Profiles & Profile Tab Posts (300 profiles; own tabs up to 400 posts each) ──
+  saveProfile(handle, profileData) {
+    if (!handle) return;
+    const hLower = String(handle).replace(/^@/, '').trim().toLowerCase();
+    if (!hLower) return;
+    this.db.prepare(`
+      INSERT INTO profiles (handle_lower, updated_at, payload) VALUES (?, ?, ?)
+      ON CONFLICT(handle_lower) DO UPDATE SET updated_at = excluded.updated_at, payload = excluded.payload
+    `).run(hLower, Date.now(), JSON.stringify(profileData));
+    this.db.prepare(`
+      DELETE FROM profiles WHERE handle_lower NOT IN (
+        SELECT handle_lower FROM profiles ORDER BY updated_at DESC LIMIT ?
+      )
+    `).run(PROFILES_MAX);
+  }
+
+  getProfile(handle) {
+    if (!handle) return null;
+    const hLower = String(handle).replace(/^@/, '').trim().toLowerCase();
+    const row = this.db.prepare('SELECT updated_at, payload FROM profiles WHERE handle_lower = ?').get(hLower);
+    if (!row) return null;
+    try { return { updatedAt: Number(row.updated_at), data: JSON.parse(row.payload) }; } catch { return null; }
+  }
+
+  getProfileTabPosts(handle, tab = 0, limit = 60, offset = 0) {
+    const hLower = String(handle || '').replace(/^@/, '').trim().toLowerCase();
+    if (!hLower) return [];
+    const rows = this.db.prepare(
+      'SELECT payload FROM profile_tab_posts WHERE handle_lower = ? AND tab = ? ORDER BY position ASC LIMIT ? OFFSET ?'
+    ).all(hLower, Number(tab) || 0, Math.max(1, Math.min(OWN_PROFILE_TAB_MAX, limit)), Math.max(0, offset));
+    const out = [];
+    for (const r of rows) {
+      try { out.push(JSON.parse(r.payload)); } catch {}
+    }
+    return out;
+  }
+
+  getProfileTabCount(handle, tab = 0) {
+    const hLower = String(handle || '').replace(/^@/, '').trim().toLowerCase();
+    if (!hLower) return 0;
+    const row = this.db.prepare(
+      'SELECT COUNT(*) AS cnt FROM profile_tab_posts WHERE handle_lower = ? AND tab = ?'
+    ).get(hLower, Number(tab) || 0);
+    return row ? Number(row.cnt) : 0;
+  }
+
+  getProfileTabMeta(handle, tab = 0) {
+    const hLower = String(handle || '').replace(/^@/, '').trim().toLowerCase();
+    if (!hLower) return { bottomCursor: '', updatedAt: 0 };
+    const row = this.db.prepare(
+      'SELECT bottom_cursor, updated_at FROM profile_tab_meta WHERE handle_lower = ? AND tab = ?'
+    ).get(hLower, Number(tab) || 0);
+    return row ? { bottomCursor: String(row.bottom_cursor || ''), updatedAt: Number(row.updated_at) || 0 } : { bottomCursor: '', updatedAt: 0 };
+  }
+
+  replaceProfileTabPosts(handle, tab, posts, bottomCursor = '', maxKeep = OWN_PROFILE_TAB_MAX) {
+    const hLower = String(handle || '').replace(/^@/, '').trim().toLowerCase();
+    if (!hLower) return;
+    const cleanTab = Number(tab) || 0;
+    const now = Date.now();
+    const sliced = posts.slice(0, maxKeep);
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare('DELETE FROM profile_tab_posts WHERE handle_lower = ? AND tab = ?').run(hLower, cleanTab);
+      const ins = this.db.prepare(`
+        INSERT INTO profile_tab_posts (handle_lower, tab, post_id, position, created_at_ms, updated_at, payload)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (let i = 0; i < sliced.length; i++) {
+        const p = sliced[i];
+        if (!p || !p.id) continue;
+        ins.run(hLower, cleanTab, String(p.id), i, Number(p.createdAtMs) || 0, now, JSON.stringify(p));
+      }
+      this.db.prepare(`
+        INSERT INTO profile_tab_meta (handle_lower, tab, bottom_cursor, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(handle_lower, tab) DO UPDATE SET
+          bottom_cursor = CASE WHEN excluded.bottom_cursor != '' THEN excluded.bottom_cursor ELSE profile_tab_meta.bottom_cursor END,
+          updated_at = excluded.updated_at
+      `).run(hLower, cleanTab, String(bottomCursor || ''), now);
+      // Trim old profile tab caches beyond PROFILES_MAX handles
+      this.db.prepare(`
+        DELETE FROM profile_tab_posts WHERE handle_lower NOT IN (
+          SELECT handle_lower FROM profile_tab_meta ORDER BY updated_at DESC LIMIT ?
+        )
+      `).run(PROFILES_MAX);
+      this.db.prepare(`
+        DELETE FROM profile_tab_meta WHERE handle_lower NOT IN (
+          SELECT handle_lower FROM profile_tab_meta ORDER BY updated_at DESC LIMIT ?
+        )
+      `).run(PROFILES_MAX);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  // ── Threads (auto-trimmed to 300 most recent) ───────────────────────
+  saveThread(tweetId, threadPayload) {
+    if (!tweetId) return;
+    this.db.prepare(`
+      INSERT INTO threads (tweet_id, updated_at, payload) VALUES (?, ?, ?)
+      ON CONFLICT(tweet_id) DO UPDATE SET updated_at = excluded.updated_at, payload = excluded.payload
+    `).run(String(tweetId), Date.now(), JSON.stringify(threadPayload));
+    this.db.prepare(`
+      DELETE FROM threads WHERE tweet_id NOT IN (
+        SELECT tweet_id FROM threads ORDER BY updated_at DESC LIMIT ?
+      )
+    `).run(THREADS_MAX);
+  }
+
+  getThread(tweetId) {
+    if (!tweetId) return null;
+    const row = this.db.prepare('SELECT updated_at, payload FROM threads WHERE tweet_id = ?').get(String(tweetId));
+    if (!row) return null;
+    try { return { updatedAt: Number(row.updated_at), data: JSON.parse(row.payload) }; } catch { return null; }
+  }
+
+  getThreadsCount() {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM threads').get();
+    return row ? Number(row.cnt) : 0;
+  }
+
+  getProfilesCount() {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM profiles').get();
+    return row ? Number(row.cnt) : 0;
+  }
+
+  // ── Push Log (auto-trimmed to 500 most recent) ──────────────────────
+  logPush(kind, title, ok, detail) {
+    this.db.prepare(
+      'INSERT INTO push_log (created_at, kind, title, ok, detail) VALUES (?, ?, ?, ?, ?)'
+    ).run(Date.now(), String(kind), String(title).slice(0, 120), ok ? 1 : 0, String(detail || '').slice(0, 240));
+    this.db.prepare(
+      'DELETE FROM push_log WHERE id NOT IN (SELECT id FROM push_log ORDER BY id DESC LIMIT ?)'
+    ).run(PUSH_LOG_MAX);
+  }
+
+  getRecentPushLogs(limit = 20) {
+    return this.db.prepare(
+      'SELECT created_at, kind, title, ok, detail FROM push_log ORDER BY id DESC LIMIT ?'
+    ).all(Math.max(1, Math.min(PUSH_LOG_MAX, limit)));
+  }
+
+  getDbSizeBytes() {
+    let total = 0;
+    for (const suffix of ['', '-wal', '-shm']) {
+      try {
+        total += statSync(this.dbPath + suffix).size;
+      } catch {}
+    }
+    return total;
+  }
+
+  enforceStorageBudget(maxBytes = DB_MAX_BYTES_GUARD) {
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {}
+    let size = this.getDbSizeBytes();
+    if (size <= maxBytes) return size;
+    // Emergency prune if database ever grows near 1 GB
+    try {
+      this.db.prepare('DELETE FROM threads WHERE tweet_id NOT IN (SELECT tweet_id FROM threads ORDER BY updated_at DESC LIMIT 100)').run();
+      this.db.prepare('DELETE FROM feed_posts WHERE tab = 0 AND position >= 2000').run();
+      this.db.prepare('DELETE FROM feed_posts WHERE tab = 1 AND position >= 2000').run();
+      this.db.exec('PRAGMA incremental_vacuum;');
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {}
+    return this.getDbSizeBytes();
+  }
+
+  close() {
+    try { this.db.close(); } catch {}
+  }
+}

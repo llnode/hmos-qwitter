@@ -1,0 +1,14 @@
+{
+  "name": "qwitter-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted personal X relay and push bridge for Qwitter HarmonyOS",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "playwright": "1.52.0"
+  }
+}
