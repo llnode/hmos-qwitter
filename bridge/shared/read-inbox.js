@@ -24,9 +24,12 @@
       }
     }
     const score = (scope) =>
-      100 * scope.querySelectorAll('[role="log"], [role="option"], [data-conversation-id], [data-testid*="conversation" i]').length +
-      scope.querySelectorAll('img, [role="listitem"], button, [role="button"]').length;
-    root = scopes.map((scope) => ({ scope, score: score(scope) }))
+      100 * scope.querySelectorAll('[role="log"], [role="option"], [data-conversation-id], [data-testid*="conversation" i], [data-testid^="dm-"]').length +
+      scope.querySelectorAll('img, [role="listitem"], button, [role="button"], input').length;
+    const nestedScopes = scopes.slice(1);
+    const activeNested = nestedScopes.filter((sc) => score(sc) > 0 || (sc.textContent || '').trim().length > 0);
+    const candidateScopes = activeNested.length > 0 ? activeNested : scopes;
+    root = candidateScopes.map((scope) => ({ scope, score: score(scope) }))
       .reduce((best, candidate) => candidate.score > best.score ? candidate : best).scope;
   }
   const AVATAR_URL_RE = /^https:\/\/(?:pbs\.twimg\.com\/(?:profile_images|default_profile_images|dm_group_avatar|dm_group_img)\/|abs\.twimg\.com\/sticky\/default_profile_images\/)/;
@@ -80,8 +83,14 @@
     }
     return (node?.innerText ?? node?.textContent ?? '').trim().slice(0, max);
   };
+  const hasEmbeddedChatScope = scopes.length > 1;
+  const xchatReady = Boolean(
+    chatOrigin ||
+    hasEmbeddedChatScope ||
+    root.querySelector('[data-testid^="dm-"], [data-testid="conversation"], [data-testid="DMDrawer"], [role="log"]')
+  );
   const page = { rows: [], messages: [], conversation: '', title: '', headerAvatar: '', locked: false, empty: false, opened: false,
-    hasOlderMessages: false, scrollerInfo: null, diag: '',
+    xchatReady, hasOlderMessages: false, scrollerInfo: null, diag: '',
     embeddedChat: !chatOrigin && chatPage && Array.from(document.querySelectorAll('iframe[src]')).some((frame) => {
       try { return new URL(frame.src).origin === 'https://chat.x.com'; } catch (_) { return false; }
     }) };
@@ -276,10 +285,13 @@
     !node.closest('[role="log"], [data-testid="dm-message-list"], [data-testid="dm-message-scroller"], nav, [role="navigation"]') &&
     !isContainerNode(node) &&
     (!node.matches('a[href]') || conversationPath.test(href(node))));
-  if (conversations.length <= 1 && !conversationPath.test(chatOrigin ? location.origin + path : path)) {
+  const canRunGenericConvFallback = !(/^\/i\/chat(?:\/|$)/i.test(path) && !xchatReady);
+  if (canRunGenericConvFallback && conversations.length <= 1 && !conversationPath.test(chatOrigin ? location.origin + path : path)) {
     const candidates = Array.from(root.querySelectorAll('[role="listitem"], [role="button"], button, [tabindex="0"], a[href]'))
       .filter((node) => {
-        if (!visible(node) || node.closest('nav, [role="navigation"], [role="log"], [data-testid="dm-message-list"], form, header')) return false;
+        if (!visible(node) || node.closest('nav, [role="navigation"], [role="banner"], [role="log"], [data-testid="dm-message-list"], [data-testid="SideNav_AccountSwitcher_Button"], [data-testid="sidebarColumn"], form, header')) return false;
+        const tid = node.getAttribute('data-testid') || '';
+        if (/(?:SideNav|AccountSwitcher|AppTabBar|TweetButton|PrimaryNav)/i.test(tid)) return false;
         if (isContainerNode(node)) return false;
         const lines = text(node, 1200).split(/\n+/).filter(Boolean);
         const identity = avatar(node) ||

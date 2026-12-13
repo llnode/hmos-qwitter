@@ -1,4 +1,4 @@
-# Qwitter Personal Relay Bridge (`qwitter-bridge` v1.6.6)
+# Qwitter Personal Relay Bridge (`qwitter-bridge` v1.6.7)
 
 Self-hosted personal X relay, multi-account isolator, cloud browser translator, and 24/7 Q Push daemon for **Qwitter (HarmonyOS)**.
 Runs on your own Linux VPS with **no paid X Developer API required** — combining pure HTTP GraphQL fast paths, an on-demand Playwright Firefox session, compressed SQLite storage, Caddy automatic HTTPS, and zero-SSH Cloud API OTA self-updates.

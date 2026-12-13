@@ -3766,20 +3766,40 @@ export class XBridgeEngine {
           }
         }
       }
+      const shadowTrimmed = shadowAllText.trim();
+      const pinPromptVisible = /(?:enter|create|verify|recover|set up).{0,24}(?:pin|passcode)|(?:输入|輸入|验证|驗證|恢复|恢復|设置|設定|创建|創建).{0,16}(?:PIN|密码|密碼|通行码|通行碼|口令)/i.test(shadowTrimmed);
       return {
         url: location.href,
         onPinRoute: /\/(?:pin|passcode|recovery)(?:\/|$)/i.test(location.pathname),
         pinInputRect,
         submitBtnRect,
         errorText,
-        shadowSnippet: shadowAllText.trim().slice(0, 260),
+        pinPromptVisible,
+        xchatMounted: Boolean(scopes.length > 1 && shadowTrimmed.length > 0),
+        shadowSnippet: shadowTrimmed.slice(0, 260),
       };
-    }).catch(() => ({ url: '', onPinRoute: false, pinInputRect: null, submitBtnRect: null, errorText: '', shadowSnippet: '' }));
+    }).catch(() => ({ url: '', onPinRoute: false, pinInputRect: null, submitBtnRect: null, errorText: '', pinPromptVisible: false, xchatMounted: false, shadowSnippet: '' }));
   }
 
-  async unlockXChatE2ee({ passcode = '', pin = '', code = '' } = {}) {
+  countValidXChatSnapRows(snap) {
+    if (!snap || !Array.isArray(snap.rows) || snap.rows.length === 0) return 0;
+    let count = 0;
+    for (const row of snap.rows) {
+      if (!row) continue;
+      const meta = normalizeXChatConvMeta(row.id, row.path);
+      if (meta.id && isValidDmConvId(meta.id)) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  async unlockXChatE2ee({ passcode = '', pin = '', code = '' } = {}, opts = {}) {
     const cleanCode = String(passcode || pin || code || '').trim();
     if (!cleanCode) throw new Error('missing_passcode');
+    const waitMs = typeof opts.tickMs === 'number' ? opts.tickMs : 900;
+    const postSubmitTickMs = typeof opts.postSubmitTickMs === 'number' ? opts.postSubmitTickMs : 1000;
+    const flushWaitMs = typeof opts.flushWaitMs === 'number' ? opts.flushWaitMs : 1500;
 
     return this.withLock('xchat:unlock', async () => {
       const page = await this.ensureSignedInSession();
@@ -3787,28 +3807,42 @@ export class XBridgeEngine {
 
       let pinInfo = null;
       let inboxSnap = null;
-      for (let tick = 0; tick < 16; tick++) {
-        await sleep(900);
+      let stableUnlockedTicks = 0;
+      for (let tick = 0; tick < 20; tick++) {
+        await sleep(waitMs);
         pinInfo = await this.inspectXChatPinScreen(page);
         if (pinInfo.pinInputRect) break;
-        if (!pinInfo.onPinRoute) {
+        if (pinInfo.onPinRoute || pinInfo.pinPromptVisible) {
+          stableUnlockedTicks = 0;
+          continue;
+        }
+        if (pinInfo.xchatMounted) {
           inboxSnap = await this.evalReadInbox(page, '');
-          if (inboxSnap && !inboxSnap.locked && (inboxSnap.rows.length > 0 || inboxSnap.empty)) {
-            break;
+          const validRows = this.countValidXChatSnapRows(inboxSnap);
+          if (inboxSnap && !inboxSnap.locked && (validRows > 0 || (inboxSnap.empty && tick >= 7))) {
+            stableUnlockedTicks++;
+            // Require >=2 consecutive ticks after XChat mount so we never beat a late /i/chat/pin/recovery redirect!
+            if ((validRows > 0 && stableUnlockedTicks >= 2 && tick >= 4) || (inboxSnap.empty && stableUnlockedTicks >= 2 && tick >= 8)) {
+              break;
+            }
+          } else {
+            stableUnlockedTicks = 0;
           }
         }
       }
 
+      let pinSubmitted = false;
       if (pinInfo && pinInfo.pinInputRect) {
         const r = pinInfo.pinInputRect;
         await page.mouse.click(r.x + r.width / 2, r.y + r.height / 2);
-        await sleep(180);
+        await sleep(Math.min(200, waitMs));
         await page.keyboard.type(cleanCode, { delay: 95 });
-        await sleep(1200);
+        pinSubmitted = true;
+        await sleep(Math.min(1200, Math.max(postSubmitTickMs, 200)));
 
         // If passcode didn't auto-submit (e.g. >4 chars recovery code), click confirm or press Enter
         const afterType = await this.inspectXChatPinScreen(page);
-        if (afterType.onPinRoute && !afterType.errorText) {
+        if ((afterType.onPinRoute || afterType.pinPromptVisible) && !afterType.errorText) {
           if (afterType.submitBtnRect) {
             const b = afterType.submitBtnRect;
             await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2).catch(() => {});
@@ -3817,16 +3851,17 @@ export class XBridgeEngine {
           }
         }
 
-        // Wait up to 14s for XChat to derive keys & redirect to /i/chat conversations
-        for (let waitTick = 0; waitTick < 14; waitTick++) {
-          await sleep(1000);
+        // Wait up to 18s for XChat to derive keys, persist to OPFS/IndexedDB, & redirect to /i/chat conversations
+        for (let waitTick = 0; waitTick < 18; waitTick++) {
+          await sleep(postSubmitTickMs);
           const st = await this.inspectXChatPinScreen(page);
           if (st.errorText) {
             return { ok: false, unlocked: false, error: st.errorText };
           }
-          if (!st.onPinRoute && !st.pinInputRect) {
+          if (!st.onPinRoute && !st.pinInputRect && !st.pinPromptVisible) {
             inboxSnap = await this.evalReadInbox(page, '');
-            if (inboxSnap && !inboxSnap.locked && (inboxSnap.rows.length > 0 || inboxSnap.empty || waitTick >= 4)) {
+            const validRows = this.countValidXChatSnapRows(inboxSnap);
+            if (inboxSnap && !inboxSnap.locked && (validRows > 0 || (inboxSnap.empty && waitTick >= 5) || waitTick >= 8)) {
               break;
             }
           }
@@ -3834,7 +3869,7 @@ export class XBridgeEngine {
       }
 
       const finalPin = await this.inspectXChatPinScreen(page);
-      if (finalPin.onPinRoute || finalPin.pinInputRect) {
+      if (finalPin.onPinRoute || finalPin.pinInputRect || finalPin.pinPromptVisible) {
         return {
           ok: false,
           unlocked: false,
@@ -3842,10 +3877,24 @@ export class XBridgeEngine {
         };
       }
 
-      await sleep(1200);
+      // Allow XChat to finish committing derived keys into Firefox OPFS/IndexedDB, then re-verify not locked
+      await sleep(flushWaitMs);
+      const postFlushPin = await this.inspectXChatPinScreen(page);
+      if (postFlushPin.onPinRoute || postFlushPin.pinInputRect || postFlushPin.pinPromptVisible) {
+        return {
+          ok: false,
+          unlocked: false,
+          error: postFlushPin.errorText || '加密密码验证未通过，请确认 4 位 XChat 密码是否正确',
+        };
+      }
+
       inboxSnap = await this.evalReadInbox(page, '');
+      const validRows = this.countValidXChatSnapRows(inboxSnap);
       if (inboxSnap && inboxSnap.locked) {
         return { ok: false, unlocked: false, error: '加密私信仍处于锁定状态，请重试' };
+      }
+      if (!pinSubmitted && !postFlushPin.xchatMounted && validRows === 0) {
+        return { ok: false, unlocked: false, error: 'XChat 加密页面仍在加载，请稍后重试解锁' };
       }
 
       this.store.setKv('xchat_e2ee_state', { unlocked: true, unlockedAt: Date.now() });
@@ -3864,9 +3913,13 @@ export class XBridgeEngine {
       this.startXChatInboxAndThreadsSync({ includeInboxScroll: true, includePrewarm: true });
       const allNow = this.store.getDmConversations(80);
       const encCount = allNow.filter((c) => c.encrypted).length;
+      console.log(
+        `[qwitter-bridge] xchat:unlock ok account=${this.accountId} pinSubmitted=${pinSubmitted} validRows=${validRows} encCount=${encCount}`
+      );
       return {
         ok: true,
         unlocked: true,
+        pinSubmitted,
         encryptedCount: encCount || xchatConvs.length,
         conversations: allNow,
       };
@@ -3946,17 +3999,21 @@ export class XBridgeEngine {
   async syncXChatInboxFromBrowser(restConvMap = null) {
     return this.withLock('xchat:inbox', async () => {
       const page = await this.ensureSignedInSession();
-      await page.goto(`${X_ORIGIN}/i/chat`, { waitUntil: 'domcontentloaded', timeout: 25000 });
+      const curUrl = String(page.url() || '');
+      const alreadyOnChatInbox = /^https:\/\/x\.com\/i\/chat\/?(?:\?.*)?$/i.test(curUrl);
+      if (!alreadyOnChatInbox) {
+        await page.goto(`${X_ORIGIN}/i/chat`, { waitUntil: 'domcontentloaded', timeout: 25000 });
+      }
       let snap = null;
-      for (let i = 0; i < 12; i++) {
+      for (let i = 0; i < 16; i++) {
         await sleep(850);
         const pinSt = await this.inspectXChatPinScreen(page);
-        if (pinSt.onPinRoute || pinSt.pinInputRect) {
+        if (pinSt.onPinRoute || pinSt.pinInputRect || pinSt.pinPromptVisible) {
           this.store.setKv('xchat_e2ee_state', { unlocked: false, unlockedAt: 0 });
           return { locked: true, conversations: [] };
         }
         snap = await this.evalReadInbox(page, '');
-        if (snap && (snap.locked || snap.rows.length > 0 || snap.empty)) break;
+        if (snap && (snap.locked || this.countValidXChatSnapRows(snap) > 0 || (snap.empty && i >= 6))) break;
       }
       if (!snap || snap.locked) {
         if (snap && snap.locked) {
@@ -4195,7 +4252,7 @@ export class XBridgeEngine {
         await sleep(850);
         if (page.isClosed()) break;
         const pinSt = await this.inspectXChatPinScreen(page);
-        if (pinSt.onPinRoute || pinSt.pinInputRect) {
+        if (pinSt.onPinRoute || pinSt.pinInputRect || pinSt.pinPromptVisible) {
           this.store.setKv('xchat_e2ee_state', { unlocked: false, unlockedAt: 0 });
           return { locked: true, messages: [], hasOlder: false };
         }
@@ -5795,7 +5852,7 @@ export class XBridgeEngine {
     return {
       ok: true,
       service: 'qwitter-bridge',
-      version: '1.6.6',
+      version: '1.6.7',
       accountId: this.accountId,
       domain: String(process.env.BRIDGE_DOMAIN || '').trim(),
       httpsConfigured: Boolean(String(process.env.BRIDGE_DOMAIN || '').trim()),

@@ -20,7 +20,7 @@ const BAKED_DIR = resolve(process.env.QWITTER_BAKED_DIR || resolve(__dirname, '.
 const OTA_CAPABLE = process.env.QWITTER_OTA_SUPERVISED === '1';
 const OTA_ACTIVE = process.env.QWITTER_OTA_ACTIVE === '1';
 const BRIDGE_TOKEN = String(process.env.BRIDGE_TOKEN || '').trim();
-const BRIDGE_VERSION = '1.6.6';
+const BRIDGE_VERSION = '1.6.7';
 let otaUpgradeInProgress = false;
 
 if (!BRIDGE_TOKEN || BRIDGE_TOKEN.length < 16) {

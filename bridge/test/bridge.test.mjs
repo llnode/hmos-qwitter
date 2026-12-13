@@ -1854,7 +1854,7 @@ test('v1.6.6: process-tree PSS/RSS reader, persistent-context watchdog, idle Fir
     const walAfter = statSync(walPath).size;
     assert.equal(walAfter, 0, 'global maintenance must truncate non-default account WAL to 0 bytes');
     assert.equal(primaryClosed, 1, 'global maintenance must idle-sleep non-default account Firefox');
-    assert.equal(betaEng.getStatus().version, '1.6.6');
+    assert.match(betaEng.getStatus().version, /^\d+\.\d+\.\d+$/);
   } finally {
     await am.shutdown();
     rmSync(amDir, { recursive: true, force: true });
@@ -1868,4 +1868,177 @@ test('v1.6.6: process-tree PSS/RSS reader, persistent-context watchdog, idle Fir
   assert.match(installTxt, /upsert_env "BROWSER_IDLE_SLEEP_SEC" "300"/);
   assert.match(installTxt, /docker builder prune -f --keep-storage=512mb/);
   assert.match(installTxt, /\$SRC_BRIDGE\/install\.sh/);
+});
+
+test('v1.6.7: read-inbox ignores X sidebar account switcher before XChat mounts & unlockXChatE2ee waits for delayed PIN screen', async () => {
+  // 1. Verify read-inbox.js does NOT scrape SideNav_AccountSwitcher_Button as a fake conversation row on /i/chat before ShadowRoot mounts
+  const vm = await import('node:vm');
+  const script = readFileSync(new URL('../shared/read-inbox.js', import.meta.url), 'utf8');
+  const makeEl = (tag, attrs = {}, innerText = '', children = []) => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      localName: tag.toLowerCase(),
+      nodeType: 1,
+      attrs: { ...attrs },
+      innerText,
+      textContent: innerText,
+      children,
+      childElementCount: children.length,
+      parentElement: null,
+      shadowRoot: null,
+      style: {},
+      get firstChild() { return children[0] || null; },
+      nextSibling: null,
+      ownerDocument: null,
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); },
+      matches(sel) {
+        if (sel.includes('SideNav_AccountSwitcher_Button') && this.attrs['data-testid'] === 'SideNav_AccountSwitcher_Button') return true;
+        if (sel === 'a[href]' && this.tagName === 'A' && this.attrs.href) return true;
+        return false;
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (sel.includes('SideNav_AccountSwitcher_Button') && cur.attrs?.['data-testid'] === 'SideNav_AccountSwitcher_Button') return cur;
+          if (sel.includes('[role="banner"]') && cur.attrs?.role === 'banner') return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      contains(node) {
+        if (node === this) return true;
+        return children.some((c) => c.contains(node));
+      },
+      getBoundingClientRect() { return { top: 600, bottom: 660, left: 20, right: 240, width: 220, height: 60 }; },
+      getRootNode() { return { getElementById: () => null }; },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (node) => {
+          for (const c of (node.children || [])) {
+            const role = c.attrs?.role || '';
+            const tid = c.attrs?.['data-testid'] || '';
+            if (
+              sel === '*' ||
+              (sel.includes('[role="button"]') && role === 'button') ||
+              (sel.includes('img') && c.tagName === 'IMG') ||
+              (sel.includes('a[href]') && c.tagName === 'A' && c.attrs?.href) ||
+              (sel.includes('dm-') && tid.startsWith('dm-'))
+            ) {
+              out.push(c);
+            }
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    for (let i = 0; i < children.length; i++) {
+      children[i].parentElement = el;
+      children[i].nextSibling = children[i + 1] || null;
+    }
+    return el;
+  };
+
+  const ownAvatar = makeEl('img', { src: 'https://pbs.twimg.com/profile_images/2116401407477858304/PrNlIV1u_normal.jpg' });
+  const switcherBtn = makeEl('div', { role: 'button', 'data-testid': 'SideNav_AccountSwitcher_Button' }, 'Qly Mail\n@QlyMail', [ownAvatar]);
+  const body = makeEl('body', {}, 'Post\nQly Mail\n@QlyMail', [switcherBtn]);
+  const win = { top: null, location: { origin: 'https://x.com', pathname: '/i/chat' }, getComputedStyle: () => ({}), URL, console: { info() {}, warn() {} } };
+  win.top = win;
+  const doc = { body, baseURI: 'https://x.com/i/chat', location: win.location, defaultView: win, querySelector: (s) => body.querySelector(s), querySelectorAll: (s) => body.querySelectorAll(s) };
+  const bindDoc = (el) => { el.ownerDocument = doc; for (const c of el.children) bindDoc(c); };
+  bindDoc(body);
+
+  const snap = vm.runInNewContext(`var qyxInboxOpenKey = ''; var qyxNotificationCategory = null; ${script}`, {
+    window: win, document: doc, location: win.location, URL, console: win.console,
+  });
+  assert.equal(snap.xchatReady, false);
+  assert.equal(snap.rows.length, 0, 'must never scrape SideNav_AccountSwitcher_Button as a DM row');
+
+  // 2. Verify unlockXChatE2ee waits past cold-boot ticks (0..4) for delayed tick-5 /i/chat/pin/recovery & actually types PIN
+  const dir = mkdtempSync(join(tmpdir(), 'qwb-unlock-v167-'));
+  const st = new BridgeStore(dir);
+  try {
+    const eng = new XBridgeEngine(st, { accountId: 'qlymail' });
+    let inspectCalls = 0;
+    let typedCode = '';
+    let clickedPin = false;
+    let unlockedState = false;
+    const mockPage = {
+      url: () => (unlockedState ? 'https://x.com/i/chat' : 'https://x.com/i/chat/pin/recovery'),
+      isClosed: () => false,
+      async goto() {},
+      mouse: { async click() { clickedPin = true; } },
+      keyboard: {
+        async type(code) { typedCode = code; unlockedState = true; },
+        async press() {},
+      },
+    };
+    eng.ensureSignedInSession = async () => mockPage;
+    eng.persistContextCookies = async () => {};
+    eng.fetchXChatInboxCatalog = async () => ({ e2eeIds: new Set(), count: 0 });
+    eng.enrichAndHealDmConversations = async () => {};
+    eng.startXChatInboxAndThreadsSync = () => {};
+    eng.inspectXChatPinScreen = async () => {
+      inspectCalls++;
+      if (!unlockedState) {
+        if (inspectCalls <= 4) {
+          // Cold boot before XChat shadow root mounts (ticks 0..3)
+          return { url: 'https://x.com/i/chat', onPinRoute: false, pinInputRect: null, submitBtnRect: null, errorText: '', pinPromptVisible: false, xchatMounted: false, shadowSnippet: '' };
+        }
+        if (inspectCalls === 5) {
+          // Shadow root just mounted ("Chat") 1 tick before redirecting to /pin/recovery
+          return { url: 'https://x.com/i/chat', onPinRoute: false, pinInputRect: null, submitBtnRect: null, errorText: '', pinPromptVisible: false, xchatMounted: true, shadowSnippet: 'Chat' };
+        }
+        // Tick 5: real PIN recovery screen appears!
+        return { url: 'https://x.com/i/chat/pin/recovery', onPinRoute: true, pinInputRect: { x: 100, y: 200, width: 40, height: 40 }, submitBtnRect: null, errorText: '', pinPromptVisible: true, xchatMounted: true, shadowSnippet: 'Enter Passcode' };
+      }
+      return { url: 'https://x.com/i/chat', onPinRoute: false, pinInputRect: null, submitBtnRect: null, errorText: '', pinPromptVisible: false, xchatMounted: true, shadowSnippet: 'Chat Living In Harmony' };
+    };
+    eng.evalReadInbox = async () => {
+      if (!unlockedState) {
+        // Even if a bogus non-numeric hash row were returned before mount, unlockXChatE2ee MUST ignore it!
+        return { locked: false, empty: false, xchatReady: false, rows: [{ id: 'c:1ds8sik', title: 'Qly Mail', text: '', path: '' }] };
+      }
+      return {
+        locked: false,
+        empty: false,
+        xchatReady: true,
+        rows: [{ id: 'c:1640277456941637635-2116401057224134656', title: 'Living In Harmony', text: 'Hello decrypted!', path: '/i/chat/1640277456941637635-2116401057224134656' }],
+      };
+    };
+
+    const res = await eng.unlockXChatE2ee({ passcode: '2468' }, { tickMs: 1, postSubmitTickMs: 1, flushWaitMs: 1 });
+    assert.equal(res.ok, true);
+    assert.equal(res.unlocked, true);
+    assert.equal(res.pinSubmitted, true, 'must have waited for delayed PIN screen and actually typed passcode');
+    assert.equal(clickedPin, true);
+    assert.equal(typedCode, '2468');
+    assert.equal(eng.isXChatUnlocked(), true);
+
+    // 3. If XChat never mounts at all, unlockXChatE2ee MUST return ok:false instead of falsely reporting success!
+    const st2 = new BridgeStore(mkdtempSync(join(tmpdir(), 'qwb-unlock-fail-')));
+    try {
+      const eng2 = new XBridgeEngine(st2, { accountId: 'slowacc' });
+      eng2.ensureSignedInSession = async () => mockPage;
+      eng2.inspectXChatPinScreen = async () => ({
+        url: 'https://x.com/i/chat', onPinRoute: false, pinInputRect: null, submitBtnRect: null,
+        errorText: '', pinPromptVisible: false, xchatMounted: false, shadowSnippet: '',
+      });
+      eng2.evalReadInbox = async () => ({ locked: false, empty: false, xchatReady: false, rows: [] });
+      const failRes = await eng2.unlockXChatE2ee({ passcode: '2468' }, { tickMs: 1, postSubmitTickMs: 1, flushWaitMs: 1 });
+      assert.equal(failRes.ok, false);
+      assert.equal(failRes.unlocked, false);
+      assert.equal(eng2.isXChatUnlocked(), false);
+      await eng2.shutdown();
+    } finally {
+      st2.close();
+    }
+    await eng.shutdown();
+  } finally {
+    st.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
